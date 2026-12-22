@@ -8,22 +8,25 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, assert, describe, expect, it, vi } from "vitest";
-import CatalogViewer from "./CatalogViewer";
-import type { Channel } from "./channels";
-import {
-    entry,
-    openNightly,
-    siteManifest,
-    stubChannels,
-    value,
-} from "./fixtures";
+import CatalogViewer, { type Channel } from "./CatalogViewer";
 import type { SiteManifest } from "./manifest";
 
-// The dialog title carries "800×480 dp", so the size is named here rather
-// than taken from the builder's default.
-const size = { widthDp: 800, heightDp: 480 };
-const manifest: SiteManifest = siteManifest({
+const value = (id: string, label = id) => ({ id, label });
+const entry = (geometry: string, scale: string) => ({
+    id: `${geometry}__${scale}__light`,
+    widthDp: 800,
+    heightDp: 480,
+    values: { geometry, scale, theme: "light" },
+    full: `full/${geometry}__${scale}__light.webp`,
+    thumb: `thumb/${geometry}__${scale}__light.webp`,
+    widthPx: 800,
+    heightPx: 480,
+});
+const manifest: SiteManifest = {
+    schemaVersion: 1,
+    generatedAt: "2026-09-20T12:00:00Z",
     gitSha: "abc1234def",
+    thumbWidth: 480,
     axes: [
         {
             id: "geometry",
@@ -42,11 +45,11 @@ const manifest: SiteManifest = siteManifest({
         },
     ],
     entries: [
-        entry({ geometry: "floor", scale: "small", theme: "light" }, size),
-        entry({ geometry: "floor", scale: "medium", theme: "light" }, size),
-        entry({ geometry: "head-unit", scale: "small", theme: "light" }, size),
+        entry("floor", "small"),
+        entry("floor", "medium"),
+        entry("head-unit", "small"),
     ],
-});
+};
 
 const stubFetch = (response: { ok: boolean; status: number; body?: unknown }) =>
     vi.stubGlobal(
@@ -71,11 +74,36 @@ const nightlyChannel: Channel = {
     assetBase: "/b/catalog/nightly/",
 };
 
-const channels = { stable: stableChannel, nightly: nightlyChannel };
+type StubResponse = { ok: boolean; status: number; body?: unknown };
 
-// A Promise plus its own resolve, for a test that needs to hold the nightly
-// manifest GET (a stubChannels Promise) pending and release it at a chosen
-// moment.
+// Distinguishes requests by method + URL, unlike stubFetch above (whose
+// single canned response cannot represent "the nightly probe fails while the
+// stable manifest loads fine"). Keyed as "<METHOD> <url>"; an unlisted
+// request throws, so a test only sees the calls it explicitly expects. A
+// value may also be a Promise (typically one a test resolves by hand later),
+// so a specific request can be held deliberately pending — `await` on a
+// plain (non-Promise) value resolves to that value immediately, so this
+// works uniformly for both.
+const stubChannelFetch = (
+    responses: Record<string, StubResponse | Promise<StubResponse>>,
+) =>
+    vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+            const key = `${init?.method ?? "GET"} ${url}`;
+            const response = await responses[key];
+            if (response === undefined)
+                throw new Error(`stubChannelFetch: unexpected request ${key}`);
+            return {
+                ok: response.ok,
+                status: response.status,
+                json: async () => response.body,
+            };
+        }),
+    );
+
+// A Promise plus its own resolve, for a test that needs to hold a specific
+// stubChannelFetch response pending and release it at a chosen moment.
 const deferred = <T,>(): {
     promise: Promise<T>;
     resolve: (value: T) => void;
@@ -402,7 +430,14 @@ describe("CatalogViewer build channel switch", () => {
     const nightlyShaPrefix = /9f8e7d6/;
 
     it("hides the switch when the nightly probe fails", async () => {
-        stubChannels(channels, { stable: manifest, nightly: "missing" });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: false, status: 404 },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
         // The probe settles on a later microtask than the manifest fetch;
@@ -419,10 +454,27 @@ describe("CatalogViewer build channel switch", () => {
 
     it("switches to the nightly channel, loading its manifest and asset paths", async () => {
         const user = userEvent.setup();
-        stubChannels(channels, { stable: manifest, nightly: nightlyManifest });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+            [`GET ${nightlyChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: nightlyManifest,
+            },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
-        await openNightly(user);
+        await waitFor(() =>
+            expect(
+                screen.getByRole("button", { name: "Nightly" }),
+            ).toBeTruthy(),
+        );
+        await user.click(screen.getByRole("button", { name: "Nightly" }));
         await waitFor(() =>
             expect(screen.getByText(nightlyShaPrefix)).toBeTruthy(),
         );
@@ -434,7 +486,14 @@ describe("CatalogViewer build channel switch", () => {
 
     it("deep-links straight into the nightly channel via ?channel=", async () => {
         window.history.replaceState(null, "", "/?channel=nightly");
-        stubChannels(channels, { nightly: nightlyManifest });
+        stubChannelFetch({
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+            [`GET ${nightlyChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: nightlyManifest,
+            },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
         expect(screen.getByText(nightlyShaPrefix)).toBeTruthy();
@@ -445,7 +504,14 @@ describe("CatalogViewer build channel switch", () => {
 
     it("falls back to the default channel when a ?channel= deep link fails its probe", async () => {
         window.history.replaceState(null, "", "/?channel=nightly");
-        stubChannels(channels, { stable: manifest, nightly: "missing" });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: false, status: 404 },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
         expect(screen.getByText(/abc1234/)).toBeTruthy();
@@ -454,10 +520,27 @@ describe("CatalogViewer build channel switch", () => {
 
     it("never puts the default channel in the URL", async () => {
         const user = userEvent.setup();
-        stubChannels(channels, { stable: manifest, nightly: nightlyManifest });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+            [`GET ${nightlyChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: nightlyManifest,
+            },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
-        await openNightly(user);
+        await waitFor(() =>
+            expect(
+                screen.getByRole("button", { name: "Nightly" }),
+            ).toBeTruthy(),
+        );
+        await user.click(screen.getByRole("button", { name: "Nightly" }));
         await waitFor(() =>
             expect(window.location.search).toContain("channel=nightly"),
         );
@@ -468,7 +551,19 @@ describe("CatalogViewer build channel switch", () => {
 
     it("keeps a valid matrix selection across a channel switch", async () => {
         const user = userEvent.setup();
-        stubChannels(channels, { stable: manifest, nightly: nightlyManifest });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+            [`GET ${nightlyChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: nightlyManifest,
+            },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
         await user.click(
@@ -477,7 +572,12 @@ describe("CatalogViewer build channel switch", () => {
         await waitFor(() =>
             expect(window.location.search).toContain("theme=dark"),
         );
-        await openNightly(user);
+        await waitFor(() =>
+            expect(
+                screen.getByRole("button", { name: "Nightly" }),
+            ).toBeTruthy(),
+        );
+        await user.click(screen.getByRole("button", { name: "Nightly" }));
         await waitFor(() =>
             expect(screen.getByText(nightlyShaPrefix)).toBeTruthy(),
         );
@@ -490,10 +590,27 @@ describe("CatalogViewer build channel switch", () => {
     it("preserves history.state when switching channels", async () => {
         const user = userEvent.setup();
         window.history.replaceState({ index: 3 }, "", "/");
-        stubChannels(channels, { stable: manifest, nightly: nightlyManifest });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+            [`GET ${nightlyChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: nightlyManifest,
+            },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
-        await openNightly(user);
+        await waitFor(() =>
+            expect(
+                screen.getByRole("button", { name: "Nightly" }),
+            ).toBeTruthy(),
+        );
+        await user.click(screen.getByRole("button", { name: "Nightly" }));
         await waitFor(() =>
             expect(window.location.search).toContain("channel=nightly"),
         );
@@ -502,7 +619,14 @@ describe("CatalogViewer build channel switch", () => {
 
     it("drops a redundant ?channel=<default> from the URL on load", async () => {
         window.history.replaceState({ index: 5 }, "", "/?channel=stable");
-        stubChannels(channels, { stable: manifest, nightly: "probe-only" });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
         await waitFor(() =>
@@ -516,7 +640,14 @@ describe("CatalogViewer build channel switch", () => {
 
     it("drops an unrecognised ?channel=<id> from the URL on load and shows the default", async () => {
         window.history.replaceState({ index: 5 }, "", "/?channel=bogus");
-        stubChannels(channels, { stable: manifest, nightly: "probe-only" });
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+        });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
         expect(screen.getByText(/abc1234/)).toBeTruthy();
@@ -528,14 +659,24 @@ describe("CatalogViewer build channel switch", () => {
 
     it("keeps the stable label and sha while a nightly switch is still loading, with no stale-data flash", async () => {
         const user = userEvent.setup();
-        const nightlyFetch = deferred<SiteManifest>();
-        stubChannels(channels, {
-            stable: manifest,
-            nightly: nightlyFetch.promise,
+        const nightlyFetch = deferred<StubResponse>();
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+            [`GET ${nightlyChannel.manifestUrl}`]: nightlyFetch.promise,
         });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
-        await openNightly(user);
+        await waitFor(() =>
+            expect(
+                screen.getByRole("button", { name: "Nightly" }),
+            ).toBeTruthy(),
+        );
+        await user.click(screen.getByRole("button", { name: "Nightly" }));
         // The click registers immediately (URL + pressed switch item), well
         // before the deliberately pending nightly fetch ever resolves.
         await waitFor(() =>
@@ -552,7 +693,7 @@ describe("CatalogViewer build channel switch", () => {
             /^Stable build/,
         );
 
-        nightlyFetch.resolve(nightlyManifest);
+        nightlyFetch.resolve({ ok: true, status: 200, body: nightlyManifest });
         await waitFor(() =>
             expect(screen.getByText(nightlyShaPrefix)).toBeTruthy(),
         );
@@ -563,14 +704,24 @@ describe("CatalogViewer build channel switch", () => {
 
     it("keeps ?channel=nightly in the URL when a matrix control changes while the switch is still loading", async () => {
         const user = userEvent.setup();
-        const nightlyFetch = deferred<SiteManifest>();
-        stubChannels(channels, {
-            stable: manifest,
-            nightly: nightlyFetch.promise,
+        const nightlyFetch = deferred<StubResponse>();
+        stubChannelFetch({
+            [`GET ${stableChannel.manifestUrl}`]: {
+                ok: true,
+                status: 200,
+                body: manifest,
+            },
+            [`HEAD ${nightlyChannel.manifestUrl}`]: { ok: true, status: 200 },
+            [`GET ${nightlyChannel.manifestUrl}`]: nightlyFetch.promise,
         });
         render(<CatalogViewer channels={[stableChannel, nightlyChannel]} />);
         await screen.findByRole("table");
-        await openNightly(user);
+        await waitFor(() =>
+            expect(
+                screen.getByRole("button", { name: "Nightly" }),
+            ).toBeTruthy(),
+        );
+        await user.click(screen.getByRole("button", { name: "Nightly" }));
         await waitFor(() =>
             expect(window.location.search).toContain("channel=nightly"),
         );
@@ -597,7 +748,7 @@ describe("CatalogViewer build channel switch", () => {
             `${stableChannel.assetBase}thumb/floor__small__light.webp`,
         );
 
-        nightlyFetch.resolve(nightlyManifest);
+        nightlyFetch.resolve({ ok: true, status: 200, body: nightlyManifest });
         await waitFor(() =>
             expect(screen.getByText(nightlyShaPrefix)).toBeTruthy(),
         );

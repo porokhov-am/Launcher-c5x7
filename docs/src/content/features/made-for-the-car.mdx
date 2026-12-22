@@ -4,13 +4,11 @@ summary: Automotive defaults for legibility and touch accuracy across screen sha
 order: 5
 ---
 
-Automotive defaults keep the dashboard legible and operable while driving. At the default display size, body text stays at or above 16 scale-independent pixels (sp), and touch targets stay at or above 64 density-independent pixels (dp). A few controls are deliberate exceptions at 48 dp: the map's compass and its zoom and locate buttons, the trip reset button, and the route clear button in nightly builds. The remove badges in the edit mode of the dock and of the pinned-apps row are smaller still. The **Settings → Screen → Driver side** setting (Left or Right) anchors the cards and the clock on the driver's side of the screen, within reach, and puts the map's compass and its locate and zoom buttons on the opposite side. The settings on this page change these defaults; they are user choices, not lockouts.
+Automotive defaults keep the dashboard legible and operable while driving. At the default display size, body text stays at or above 16 scale-independent pixels (sp), and touch targets stay at or above 64 density-independent pixels (dp). The **Settings → Screen → Driver side** setting (Left or Right) anchors the cards, the clock and the map controls on the driver's side of the screen, within reach. The settings on this page change these defaults; they are user choices, not lockouts.
 
 ## Layout
 
-The dashboard supports landscape and portrait orientations, at aspect ratios from wide head units to car-mounted phones in portrait. The dashboard reflows across a matrix of screen sizes rather than targeting one resolution. Display size offers five steps from Small to Large. The default, Medium, keeps the 16 sp and 64 dp minimums above, apart from those exceptions. Small and Compact scale the whole interface below Medium to fit more on screen, as Android's own display-size control does.
-
-**Settings → Screen → Orientation** follows the device by default (**Auto**); **Landscape** or **Portrait** fixes the orientation for a unit that reports the wrong one. **Fullscreen**, on by default, hides Android's status and navigation bars. **Keep screen on**, also on by default, keeps the screen awake while the launcher is in front.
+The dashboard supports landscape and portrait orientations, at aspect ratios from wide head units to car-mounted phones in portrait. The dashboard reflows across a matrix of screen sizes rather than targeting one resolution. Display size offers five steps from Small to Large. The default, Medium, keeps the 16 sp and 64 dp minimums above. Small and Compact scale the whole interface below Medium to fit more on screen, as Android's own display-size control does.
 
 ## Three device classes
 
@@ -18,13 +16,9 @@ The dashboard supports landscape and portrait orientations, at aspect ratios fro
 - **Android head units**: aftermarket units installed in the dashboard and running Android, in landscape or portrait, with large screens at low pixel density.
 - **Car-mounted phones**: a smartphone mounted as a car-navigation display. Here the launcher also runs as a regular app; making it the default home screen stays optional, because a phone is a shared, everyday device.
 
-As the default home app, the launcher keeps Android's Back on the dashboard: Back closes an open panel or sheet, and with nothing open it does nothing. As a regular app, Back leaves the launcher as it leaves any other app.
-
-On Android 14 and later, the back gesture shows what it closes: the app search and the sheets that open over Settings shrink under your finger, and you can still call the gesture off by moving the finger back.
-
 ## Appearance
 
-Material You dynamic color by default, fixed accent presets as an alternative, a light/dark/automatic theme, and a configurable glass look for the floating cards. **Settings → Appearance → Glass** sets the blur, the glass opacity, a border, and a drop shadow with adjustable intensity and size.
+Material You dynamic color by default, fixed accent presets as an alternative, a light/dark/automatic theme, and a configurable glass look (blur, borders and drop shadows) for the floating cards.
 
 ## Typography
 
@@ -36,39 +30,11 @@ The system font by default, any Google Fonts family per slot (a Latin face plus 
 - Calendar, weather and music cards toggle individually, and the calendar card can show only the date, weekday and month; the music card's spectrum, album name and cover art each have a visibility switch, and the optional video window has its own switch and picture gate.
 - Speed, temperature and clock format default to Auto, which follows the system settings; **Settings → Units** sets each one explicitly. No single market is privileged: language, units and locale-specific behavior adapt per device.
 
-## Languages
-
-The launcher's text follows the device language. Besides English, it ships 15 translations: Arabic, Chinese (Simplified), Chinese (Traditional), French, German, Indonesian, Italian, Japanese, Korean, Portuguese, Russian, Spanish, Thai, Turkish and Vietnamese. A device language outside this list shows English. Android 13 can also set the launcher's language apart from the device language, under **Settings → System → Languages & input → App languages** or **Settings → Apps → Femto Car Launcher → Language**.
-
-- Arabic lays the dashboard out right to left. Media playback controls and their progress bar stay left to right, as playback controls do in every language.
-- Numbers use the digits 0–9 in every language.
-- Spoken turn prompts stay in English.
-
-The translations are machine translations that no native speaker has reviewed yet. If a phrase reads wrong, report it as [`CONTRIBUTING.md`](https://github.com/seijikohara/femto-car-launcher/blob/main/CONTRIBUTING.md) describes, and I will correct it.
-
 ## Vehicle motion
 
 The dashboard layout does not change with vehicle motion, and the launcher has no driving lockout. Responsibility for distraction stays with the driver. A few features gate themselves on motion instead:
 
 - The optional video window's picture stays hidden until the Global Positioning System (GPS) reads the vehicle as stopped.
-- Destination typing, saving, renaming and deleting pause while GPS reads the vehicle as moving.
+- Destination typing, saving and deleting pause while GPS reads the vehicle as moving.
 - Long music titles scroll only while the vehicle is parked.
 - While the vehicle is known to be moving, an update does not start installing, and the dashboard does not show the update prompt. An install confirmation already on screen when motion starts stays answerable.
-
-## Settings
-
-The dock's **Settings** button opens Settings. The [settings reference](/settings/) lists every row with its choices and its default. The categories, in order:
-
-- **Appearance**: theme, accent color, map colors, the glass look and fonts. This page and [Live map](/features/live-map/) describe them.
-- **Screen**: display size, orientation, driver side, full screen, the dock, the assistant and motion. See this page and [Apps and voice](/features/apps-and-voice/).
-- **Units**: speed and distance, temperature and the clock. See this page and [Glanceable panels](/features/panels/).
-- **Map**: the map provider, its rendering options and the camera. See [Live map](/features/live-map/).
-- **Navigation**: what the route preview does. Only nightly builds with the OpenStreetMap provider list this category; see [Live map](/features/live-map/).
-- **Location**: the position requests, background ranging, trips and the track history. See [Driving data and trips](/features/driving-data/).
-- **Panels**: which cards show and what they hold. See [Glanceable panels](/features/panels/).
-- **Updates**: the installed version and in-app updates. See [Install](/install/).
-- **System**: links to Android's settings, diagnostics, licenses, the privacy policy and the terms, and a full reset. See [Privacy and data](/features/privacy/).
-
-Every category except System has a reset icon in its header, **Reset this section**, which restores that category's settings to their defaults after asking. It keeps the keys and addresses you entered.
-
-Under **Settings → System**, **Notification access** opens Android's notification access settings, where the music card gets its access, and **System settings** opens Android's Settings app. **Reset to defaults** opens a list where you tick the categories to reset; every category starts ticked, and with all of them ticked the reset also covers a category that Settings does not list. A separate row, **Keys and addresses you entered** (Google Maps key, Map ID, custom style URL, tile host), starts unticked; ticking it deletes those values and also puts the map provider back to its default. Neither kind of reset touches the dock layout and the **Status icons** switch, the app panel's pins, hidden apps, layout and icon size, the picked video file, saved places, the track history, or downloaded routing data and map regions.

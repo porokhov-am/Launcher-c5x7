@@ -47,9 +47,8 @@ function schemeOf(path: string): string {
 }
 
 // Single source of truth for what a href-like string points at, shared by
-// withBaseOf() below, the two Markdown plugins (satteri-base-urls and
-// satteri-repo-links) and Button.astro, so they can never disagree about a
-// value.
+// withBase() below and the content-collection validators, so validation and
+// rendering can never disagree about a value.
 export function classifyHref(path: string): HrefKind {
     const value = trimUrl(path);
     // Two leading slashes mean another origin. Browsers fold a backslash into a

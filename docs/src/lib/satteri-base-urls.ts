@@ -2,9 +2,7 @@ import type { HastPluginDefinition } from "satteri";
 import { classifyHref, withBaseOf } from "./url";
 
 // Attributes that hold a single URL. Markdown itself only produces `a[href]`
-// and `img[src]`, and those are the only ones the real pipeline reaches: an
-// element written by hand in an MDX body is a JSX node, which the `element`
-// visitor never sees, so the other entries take effect on no page today.
+// and `img[src]`; the rest cover elements an MDX body can render directly.
 //
 // Multi-URL attributes (`srcset`) are deliberately left alone: they only appear
 // in hand-written markup, and a half-rewritten candidate list is worse than an
