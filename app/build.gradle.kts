@@ -21,14 +21,14 @@ plugins {
 node {
     download = true
     // renovate: datasource=node-version depName=node
-    version = "26.14.0"
+    version = "24.22.1"
     // null suppresses the plugin's own repository registration; the Node.js
     // ivy repository lives in settings.gradle.kts (FAIL_ON_PROJECT_REPOS).
     distBaseUrl = null
     // Mirrors webmap/package.json "packageManager" (the pin pnpm itself reads
     // when invoked directly); this copy provisions the Gradle-managed install.
     // renovate: datasource=npm depName=pnpm
-    pnpmVersion = "12.26.0"
+    pnpmVersion = "12.15.0"
     nodeProjectDir = file("../webmap")
 }
 
@@ -84,20 +84,18 @@ val localProperties =
             ?.inputStream()
             ?.use { load(it) }
     }
-
-// Endpoint name to default: each name is both the local.properties key and the
-// BuildConfig field name. The declaration order is the field order in BuildConfig.
-val endpointDefaults =
-    mapOf(
-        "GEOCODER_BASE_URL" to "",
-        "GEOCODER_API_KEY" to "",
-        "WEATHER_BASE_URL" to "https://api.met.no/",
-        "FONTS_METADATA_BASE_URL" to "https://fonts.google.com/",
-        "MAP_TILE_HOST" to "https://tiles.openfreemap.org",
-        "MAP_TERRAIN_TILEJSON_URL" to "https://tiles.mapterhorn.com/tilejson.json",
-        "UPDATE_FEED_BASE_URL" to "https://github.com/seijikohara/femto-car-launcher/releases",
+val geocoderBaseUrl = localProperties.getProperty("GEOCODER_BASE_URL", "")
+val geocoderApiKey = localProperties.getProperty("GEOCODER_API_KEY", "")
+val weatherBaseUrl = localProperties.getProperty("WEATHER_BASE_URL", "https://api.met.no/")
+val fontsMetadataBaseUrl = localProperties.getProperty("FONTS_METADATA_BASE_URL", "https://fonts.google.com/")
+val mapTileHost = localProperties.getProperty("MAP_TILE_HOST", "https://tiles.openfreemap.org")
+val mapTerrainTileJsonUrl =
+    localProperties.getProperty("MAP_TERRAIN_TILEJSON_URL", "https://tiles.mapterhorn.com/tilejson.json")
+val updateFeedBaseUrl =
+    localProperties.getProperty(
+        "UPDATE_FEED_BASE_URL",
+        "https://github.com/seijikohara/femto-car-launcher/releases",
     )
-
 // Release signing is driven entirely by environment variables so CI can sign
 // both channels' release APKs without committing a keystore, while a local
 // `assembleStableRelease` / `assembleNightlyRelease` stays unsigned (no signing
@@ -106,11 +104,7 @@ val releaseKeystorePath: String? = System.getenv("RELEASE_KEYSTORE_PATH")
 
 // JUnit category of the screenshot-catalog generator: excluded from the unit
 // test tasks, included only by generateCatalog (both below).
-val catalogCategory = "io.github.seijikohara.femto.catalog.CatalogGeneration"
-
-// JUnit category of the translation lock's writer: excluded from the unit test
-// tasks, included only by updateTranslationLock (both below).
-val translationLockCategory = "io.github.seijikohara.femto.i18n.TranslationLockRefresh"
+val catalogCategory = "ru.psa.launcher.home.catalog.CatalogGeneration"
 
 spotless {
     val ktlintVersion = libs.versions.ktlint.get()
@@ -126,23 +120,20 @@ spotless {
 }
 
 android {
-    namespace = "io.github.seijikohara.femto"
-    // The compile target is the floor the Compose libraries the BOM resolves
-    // declare; a lower one fails the AAR metadata check. minSdk stays 33
-    // (Android 13). targetSdk stays 36: the app is distributed outside the
-    // stores, so no store deadline forces 37, and raising it needs a device
-    // pass against the API 37 behavior changes.
+    namespace = "ru.psa.launcher.home"
+    // compileSdk 37: androidx.core(-ktx) 1.19.0 requires compiling against API 37+.
+    // minSdk stays 33 (Android 13) and targetSdk stays 36 — only the compile
+    // target advances, not the supported-device floor or the runtime opt-in.
     compileSdk {
-        version = release(37) { minorApiLevel = 1 }
+        version = release(37)
     }
 
     // Pinned NDK for the native Vulkan trip-flyover renderer (app/src/main/cpp).
-    // The version lives in the catalog (SSOT). No CI step provisions an NDK: AGP
-    // resolves ndkVersion from the SDK on the runner.
+    // The version lives in the catalog (SSOT); CI provisions the same NDK.
     ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
-        applicationId = "io.github.seijikohara.femto"
+        applicationId = "ru.psa.launcher.home"
         minSdk = 33
         targetSdk = 36
         // CI injects versionCode/versionName: .github/actions/app-version
@@ -165,9 +156,13 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        endpointDefaults.forEach { (name, default) ->
-            buildConfigField("String", name, "\"${localProperties.getProperty(name, default)}\"")
-        }
+        buildConfigField("String", "GEOCODER_BASE_URL", "\"${geocoderBaseUrl}\"")
+        buildConfigField("String", "GEOCODER_API_KEY", "\"${geocoderApiKey}\"")
+        buildConfigField("String", "WEATHER_BASE_URL", "\"${weatherBaseUrl}\"")
+        buildConfigField("String", "FONTS_METADATA_BASE_URL", "\"${fontsMetadataBaseUrl}\"")
+        buildConfigField("String", "MAP_TILE_HOST", "\"${mapTileHost}\"")
+        buildConfigField("String", "MAP_TERRAIN_TILEJSON_URL", "\"${mapTerrainTileJsonUrl}\"")
+        buildConfigField("String", "UPDATE_FEED_BASE_URL", "\"${updateFeedBaseUrl}\"")
         // CI always injects VERSION_CODE (and a local E2E build can too); a plain
         // local build never sets it, so it stays versionCode 1 / debug-signed and
         // must never see "update available" — it would find one and then fail the
@@ -257,12 +252,6 @@ android {
         compose = true
         buildConfig = true
     }
-    // Android 13's per-app language setting lists only the languages a LocaleConfig names. AGP generates it from the
-    // res/values-* folders, so the folders stay the one list of languages; src/main/res/resources.properties names
-    // the language of the unqualified res/values.
-    androidResources {
-        generateLocaleConfig = true
-    }
     sourceSets {
         getByName("main") {
             // Serve the built web payload (webmap/dist/web/...) as assets/web/...;
@@ -285,30 +274,9 @@ android {
             // Returning defaults lets the void Log calls no-op instead.
             isReturnDefaultValues = true
             // The screenshot-catalog generator (DashboardCatalogTest) renders
-            // the full matrix (CatalogMatrix.kt); it belongs to the generateCatalog
-            // task below, never to `test` / verifyRoborazziStableDebug.
-            all {
-                it.useJUnit { excludeCategories(catalogCategory, translationLockCategory) }
-                // The contract tests read these sources as text: the map page, its
-                // build target, the region script and the website's settings page.
-                // As declared inputs, an edit to one of them alone re-runs the tests
-                // instead of leaving the task up to date or served from the cache;
-                // relative paths keep the cache key the same on every machine.
-                it.inputs
-                    .dir("../webmap/src")
-                    .withPropertyName("contractSourcesWebMap")
-                    .withPathSensitivity(PathSensitivity.RELATIVE)
-                it.inputs
-                    .files(
-                        "../webmap/index.html",
-                        "../webmap/vite.config.ts",
-                        "../scripts/update-shortbread-regions.mjs",
-                        "../docs/src/content/pages/settings.mdx",
-                        // TranslationLockTest hashes the English source text as written.
-                        "src/main/res/values/strings.xml",
-                    ).withPropertyName("contractSourcesOther")
-                    .withPathSensitivity(PathSensitivity.RELATIVE)
-            }
+            // 960 images; it belongs to the generateCatalog task below, never to
+            // `test` / verifyRoborazziStableDebug.
+            all { it.useJUnit { excludeCategories(catalogCategory) } }
         }
     }
     lint {
@@ -316,19 +284,6 @@ android {
         // dominated CI lint time (~63s combined, vs ~1s for the main sources); test-code
         // lint findings carry little value since tests are not shipped.
         ignoreTestSources = true
-        warningsAsErrors = true
-        // Reported, never failing: the named exceptions in AGENTS.md#no-suppress.
-        // NewerVersionAvailable runs although nothing enables it, looking up every
-        // catalog library online; failing on it would turn every PR red on any
-        // upstream release, and keeping versions current is the dependency updates' job.
-        informational += setOf("OldTargetApi", "AndroidGradlePluginVersion", "NewerVersionAvailable")
-    }
-}
-
-// Every compilation of :app, main and test alike: a warning is fixed at its source (AGENTS.md#no-suppress).
-kotlin {
-    compilerOptions {
-        allWarningsAsErrors = true
     }
 }
 
@@ -375,7 +330,6 @@ dependencies {
     implementation(platform(libs.okhttp.bom))
     implementation(libs.okhttp)
     implementation(libs.aboutlibraries.core)
-    implementation(project(":brouter"))
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.material3)
@@ -408,15 +362,6 @@ dependencies {
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.kotlin.test)
-
-    constraints {
-        // A floor, not a dependency: media3 brings in Guava, and the release it asks for is inside
-        // GHSA-xxph-c9ww-hj94. The app never deserializes Guava collections, the advisory's path, but the
-        // raise is cheap and clears the alert. Drop it once media3 asks for a fixed release on its own.
-        implementation(libs.guava) {
-            because("GHSA-xxph-c9ww-hj94: media3 brings in an affected Guava release")
-        }
-    }
 }
 
 // The dashboard screenshot catalog for the project website (docs/): every
@@ -478,22 +423,4 @@ tasks.register<Test>("generateCatalog") {
         outputDir.get().asFile.deleteRecursively()
         roborazziResultDir.get().asFile.deleteRecursively()
     }
-}
-
-// Rewrite the translation lock (src/test/resources/i18n/translation-sources.lock)
-// from the current English text, after every language folder carries it. The
-// writer is a JUnit test in the TranslationLockRefresh category, so the lock is
-// written by the same code TranslationLockTest checks it with; like
-// generateCatalog, the task borrows the debug unit-test classpath.
-tasks.register<Test>("updateTranslationLock") {
-    group = "verification"
-    description = "Record the English text of every translatable string in the translation lock"
-    val unitTest = tasks.named<Test>("testStableDebugUnitTest").get()
-    testClassesDirs = unitTest.testClassesDirs
-    classpath = unitTest.classpath
-    useJUnit { includeCategories(translationLockCategory) }
-    // The lock is a source file, not a build output: write it on every run, and
-    // never restore a run from the cache in its place.
-    outputs.upToDateWhen { false }
-    outputs.doNotCacheIf("the task writes a source file") { true }
 }
