@@ -334,6 +334,12 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.aboutlibraries.core)
 
+    // BRouter routing engine: vendored as the :brouter java-library module
+    // (see brouter/build.gradle.kts — the five upstream engine modules built
+    // from source into one artifact, because upstream publishes only behind
+    // a login). BRouterEngine.kt is the sole consumer of its types.
+    implementation(project(":brouter"))
+
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.material3)
     implementation(libs.material.kolor)
