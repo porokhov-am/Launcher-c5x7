@@ -16,7 +16,7 @@ Visual verification on the head-unit geometry. `$ARGUMENTS` names the screen or 
 
 - **Tools**: resolve `adb` / `emulator` from `PATH` first (`command -v adb`; the Bash shell initializes from your profile — the committed allowlist covers bare invocations). If not on `PATH`, use `$ANDROID_HOME/{platform-tools,emulator}`, else the conventional SDK root (`~/Library/Android/sdk` on macOS, `~/Android/Sdk` on Linux); absolute-path invocations prompt unless mirrored in `.claude/settings.local.json`. `local.properties` and `~/Library` may be Read-denied — use `ls`/adb, not `cat`. Gradle finds the SDK via `local.properties` regardless.
 - **AVD**: `TBox-Mock-Play` — 1280x720 @ 160 dpi (the 800x480 dp head-unit geometry) with Google Play, so a signed-in account provides real calendar events and media sessions. The definition is **committed in this skill directory**: `create-avd.sh` writes the AVD registry files directly from `tbox-mock-play.config.ini` (no avdmanager / cmdline-tools needed; only the `android-33 google_apis_playstore` system image for the host arch must be installed). Google sign-in inside the AVD stays a one-time manual step per machine — account state is not portable.
-- **App id**: the stable flavor is `io.github.seijikohara.femto` (no debug suffix); nightly adds `.nightly` (`io.github.seijikohara.femto.nightly`). Only the stable flavor has a debug variant, so this skill always builds, installs, and grants permissions to the stable app id.
+- **App id**: the stable flavor is `ru.psa.launcher.home` (no debug suffix); nightly adds `.nightly` (`ru.psa.launcher.home.nightly`). Only the stable flavor has a debug variant, so this skill always builds, installs, and grants permissions to the stable app id.
 
 ## Procedure
 
@@ -44,10 +44,10 @@ Visual verification on the head-unit geometry. `$ARGUMENTS` names the screen or 
 
    Note: `connectedStableDebugAndroidTest` **uninstalls the app afterward** — run `:app:installStableDebug` (or `adb install -r`) again before manual screenshots. After a reinstall, `am force-stop` + restart the app so the running process is the new code.
 
-4. **Pre-grant runtime permissions** — the startup permission dialog blocks the dashboard (`requestRuntimePermissions`, called from `MainActivity#onCreate`, pops a location dialog on first run; uiautomator shows `com.google.android.permissioncontroller`). Pre-grant to skip it:
+4. **Pre-grant runtime permissions** — the startup permission dialog blocks the dashboard (`MainActivity.requestRuntimePermissions()` pops a location dialog on first run; uiautomator shows `com.google.android.permissioncontroller`). Pre-grant to skip it:
 
    ```bash
-   adb shell pm grant io.github.seijikohara.femto android.permission.{ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,READ_CALENDAR,READ_PHONE_STATE,BLUETOOTH_CONNECT}
+   adb shell pm grant ru.psa.launcher.home android.permission.{ACCESS_FINE_LOCATION,ACCESS_COARSE_LOCATION,READ_CALENDAR,READ_PHONE_STATE,BLUETOOTH_CONNECT}
    ```
 
    then `am force-stop` + restart.
@@ -63,7 +63,6 @@ Visual verification on the head-unit geometry. `$ARGUMENTS` names the screen or 
 ## Notes and former limitations
 
 - The live map WebView **renders on the emulator** (verified 2026-07 under both `-gpu host` and `swiftshader_indirect`); the old "GL surface cannot present" limitation no longer reproduces. A blank map is **not** expected — check the `-gpu` mode and logcat before suspecting a regression.
-- A map of one flat light-blue colour usually means the emulator's position is over water: at the follow zoom the view holds nothing but the water layer. Check the position with `adb shell dumpsys location`, then send a fix on land with `adb emu geo fix <longitude> <latitude>` (longitude first) before suspecting the renderer. DevTools' `Page.captureScreenshot` shows only the page background, so judge the map from `screencap`.
 - The Play system image has no `adb root`; runtime grants via `pm grant` still work.
 
 ## Report
