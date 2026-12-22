@@ -2,13 +2,12 @@
 // surface the host drives via evaluateJavascript, the femtoBridge event
 // channel back into Kotlin, per-page logging, error throttling, and the
 // pending-call stubs that buffer host pushes until the backend module has
-// loaded. The host side of every contract in this file lives in
-// WebMapView.kt, LiveMapBridge.kt, LiveMapWebView.kt and LiveMapScripts.kt.
+// loaded. WebMapView.kt is the host side of every contract in this file.
 
 // Android -> JS surface, called by the host through evaluateJavascript. Every
 // function is feature-detected on the Kotlin side (`window.updateCamera && ...`),
 // so the names below are a compatibility contract — never rename without
-// updating LiveMapScripts.kt. The full surface is declared once here; each backend
+// updating WebMapView.kt. The full surface is declared once here; each backend
 // module installs the subset it implements (the boot stubs install all of
 // them, so the host never calls into a hole).
 declare global {
@@ -50,33 +49,6 @@ declare global {
             pageAttribution: boolean,
         ) => void;
         setFeatures: (buildings: boolean, terrain: boolean, buildingColor: string) => void;
-        // The route line: a flat [lat, lon, lat, lon, …] array plus the main
-        // line and casing colours as CSS hex. The page validates the payload
-        // (route.ts decodeRoute); one it cannot draw clears the route. Never
-        // sent to the Google page: its terms forbid drawing a route over it.
-        setRoute: (latLons: number[], lineColor: string, casingColor: string) => void;
-        clearRoute: () => void;
-        // The other routes on the host's choice card: one flat lat, lon array
-        // per route plus the line colour as CSS hex, validated like the route
-        // (route.ts decodeRouteAlternatives). OSM page only, like the route.
-        setRouteAlternatives: (latLonsList: number[][], color: string) => void;
-        clearRouteAlternatives: () => void;
-        // Show the route and its alternatives from above while the host
-        // offers the choice: the camera fits them into the map minus what
-        // the overlays cover on each side, given as fractions (0..1) of the
-        // map's height (top, bottom) or width (right, left). [zoomSteps] is
-        // the host's zoom-button offset for the overview: 0 at the start of a
-        // choice, +1 / −1 per press. The clear returns the camera to where
-        // the overview found it (follow-camera.ts). OSM page only, like the
-        // route.
-        setRouteOverview: (
-            top: number,
-            right: number,
-            bottom: number,
-            left: number,
-            zoomSteps: number,
-        ) => void;
-        clearRouteOverview: () => void;
         // Google Maps only.
         setGoogleMapsOptions: (mapType: string, traffic: boolean) => void;
         // Callback the Google Maps JS API invokes when authentication fails;
@@ -105,13 +77,7 @@ declare global {
 // without data paints too). "lens" = whether the Google page has measured its
 // tilted map's perspective (lens.ts), for the MAP diagnostics section only —
 // never a success signal: "measured,source=<webgl|canvas>,fovy=<deg>",
-// "unmeasured,source=<…>", or "unused" (a raster or flat map needs none).
-// "overview" = whether the OSM page shows the route overview the host
-// requested (follow-camera.ts), a boolean like "follow": true when the camera
-// first shows it, false when it stops being shown for any reason (the host's
-// clear, or the user's locate dismissing it); the host's zoom buttons step
-// the overview only while it is shown. "longpress" = a touch held still on the OSM map picked a point,
-// "<lat>,<lon>" (long-press.ts); the Google page never sends it. No
+// "unmeasured,source=<…>", or "unused" (a raster or flat map needs none). No
 // kind triggers a backend switch — the host keeps the chosen backend (no
 // auto-fallback).
 export type MapEventKind =
@@ -122,9 +88,7 @@ export type MapEventKind =
     | "bearing"
     | "frames"
     | "tile"
-    | "lens"
-    | "overview"
-    | "longpress";
+    | "lens";
 
 // Function-typed properties rather than methods: the backends destructure
 // the reporter and hand its functions around (`const { log, report } =
@@ -133,7 +97,7 @@ export interface PageReporter {
     // Diagnostic logging only (visible via chrome://inspect or the debug
     // build's WebChromeClient); prefixed per backend for logcat greppability.
     log: (msg: string) => void;
-    // The detail is a string, or the follow or overview state as a boolean; the host
+    // The detail is a string, or the follow state as a boolean; the host
     // receives it stringified either way.
     report: (kind: MapEventKind, detail: string | boolean) => void;
     // Tile / style fetch failures (and uncaught page errors) can fire per
@@ -155,15 +119,6 @@ const SECRET_QUERY_PARAM =
 
 export function redactSecrets(detail: string): string {
     return detail.replace(SECRET_QUERY_PARAM, "$1<redacted>");
-}
-
-// The longest error or fatal detail the page sends the host: an error message
-// can be any length.
-export const MAX_DETAIL_CHARS = 200;
-
-// The message of anything thrown or rejected; a non-Error value as its string.
-export function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 // Module-scoped (it captures nothing per reporter): the one funnel for every
@@ -195,7 +150,7 @@ export function createReporter(prefix: string): PageReporter {
             const now = Date.now();
             if (now - throttle.lastMs >= ERROR_REPORT_INTERVAL_MS) {
                 throttle.lastMs = now;
-                reportToHost("error", detail.slice(0, MAX_DETAIL_CHARS));
+                reportToHost("error", detail.slice(0, 200));
             }
         },
     };
@@ -217,27 +172,19 @@ export function createReporter(prefix: string): PageReporter {
 // a float compare would re-send visually identical bearings.
 export const BEARING_REPORT_INTERVAL_MS = 150;
 
-// The timer seam of the page's timed logic (the bearing report, the load
-// watchdogs, the long press, the auto re-follow): the page runs it on
-// setTimeout, and the tests inject a fake clock to drive time. It returns a
-// cancel that drops the timer before it runs (clearTimeout on the page);
-// callers that never cancel ignore it.
-export type Schedule = (callback: () => void, delayMs: number) => () => void;
-
-export const defaultSchedule: Schedule = (callback, delayMs) => {
-    const id = setTimeout(callback, delayMs);
-    return () => clearTimeout(id);
-};
-
 export function createBearingReporter(
     report: (kind: MapEventKind, detail: string) => void,
     deps: {
         now?: () => number;
-        schedule?: Schedule;
+        schedule?: (callback: () => void, delayMs: number) => void;
     } = {},
 ): (bearingDeg: number) => void {
     const now = deps.now ?? (() => Date.now());
-    const schedule = deps.schedule ?? defaultSchedule;
+    const schedule =
+        deps.schedule ??
+        ((callback: () => void, delayMs: number) => {
+            setTimeout(callback, delayMs);
+        });
     // Mutable throttle state in a const holder (let/var are banned — see the
     // lint block in vite.config.ts and no-let.js). held is the bearing
     // waiting for the interval to end; armed, whether a timer is pending for
@@ -293,7 +240,7 @@ export function installGlobalErrorHooks(reporter: PageReporter): void {
         reporter.reportErrorThrottled(e.message || "uncaught error");
     });
     window.addEventListener("unhandledrejection", (e) => {
-        const reason = errorMessage(e.reason);
+        const reason = e.reason instanceof Error ? e.reason.message : String(e.reason);
         reporter.log(`unhandledrejection: ${reason}`);
         reporter.reportErrorThrottled(reason);
     });
@@ -305,40 +252,27 @@ export function installGlobalErrorHooks(reporter: PageReporter): void {
 // run, but the backend chunk behind the dynamic import — and the Google CDN
 // load inside it — resolve later. The stubs record the LATEST
 // call per function; the backend module replays them after installing the
-// real implementations (replayPendingCalls).
+// real implementations (each in its own push order).
 export interface PendingBridgeCalls {
     updateCamera: Parameters<Window["updateCamera"]> | null;
     setStyleUrl: Parameters<Window["setStyleUrl"]> | null;
     setFeatures: Parameters<Window["setFeatures"]> | null;
-    // A clearRoute resets it: a fresh page has no route to clear.
-    setRoute: Parameters<Window["setRoute"]> | null;
-    // Likewise reset by clearRouteAlternatives.
-    setRouteAlternatives: Parameters<Window["setRouteAlternatives"]> | null;
-    // Likewise reset by clearRouteOverview.
-    setRouteOverview: Parameters<Window["setRouteOverview"]> | null;
     setGoogleMapsOptions: Parameters<Window["setGoogleMapsOptions"]> | null;
     setFollow: boolean | null;
     setNorthUp: boolean | null;
     onHostResume: boolean;
 }
 
-export function emptyPendingCalls(): PendingBridgeCalls {
-    return {
+export function installPendingStubs(): PendingBridgeCalls {
+    const pending: PendingBridgeCalls = {
         updateCamera: null,
         setStyleUrl: null,
         setFeatures: null,
-        setRoute: null,
-        setRouteAlternatives: null,
-        setRouteOverview: null,
         setGoogleMapsOptions: null,
         setFollow: null,
         setNorthUp: null,
         onHostResume: false,
     };
-}
-
-export function installPendingStubs(): PendingBridgeCalls {
-    const pending = emptyPendingCalls();
     window.updateCamera = (...a) => {
         pending.updateCamera = a;
     };
@@ -347,24 +281,6 @@ export function installPendingStubs(): PendingBridgeCalls {
     };
     window.setFeatures = (...a) => {
         pending.setFeatures = a;
-    };
-    window.setRoute = (...a) => {
-        pending.setRoute = a;
-    };
-    window.clearRoute = () => {
-        pending.setRoute = null;
-    };
-    window.setRouteAlternatives = (...a) => {
-        pending.setRouteAlternatives = a;
-    };
-    window.clearRouteAlternatives = () => {
-        pending.setRouteAlternatives = null;
-    };
-    window.setRouteOverview = (...a) => {
-        pending.setRouteOverview = a;
-    };
-    window.clearRouteOverview = () => {
-        pending.setRouteOverview = null;
     };
     window.setGoogleMapsOptions = (...a) => {
         pending.setGoogleMapsOptions = a;
@@ -379,25 +295,6 @@ export function installPendingStubs(): PendingBridgeCalls {
         pending.onHostResume = true;
     };
     return pending;
-}
-
-// Replay the calls the boot stubs recorded, once the backend module has
-// installed its real implementations. One order for every backend, mirroring
-// the host's push sequence; the route overview comes after the camera push,
-// so its first fit already counts the fix. A function the backend does not
-// implement still holds its stub, so replaying it only records the same
-// arguments again.
-export function replayPendingCalls(pending: PendingBridgeCalls): void {
-    if (pending.setStyleUrl) window.setStyleUrl(...pending.setStyleUrl);
-    if (pending.setFeatures) window.setFeatures(...pending.setFeatures);
-    if (pending.setGoogleMapsOptions) window.setGoogleMapsOptions(...pending.setGoogleMapsOptions);
-    if (pending.setRoute) window.setRoute(...pending.setRoute);
-    if (pending.setRouteAlternatives) window.setRouteAlternatives(...pending.setRouteAlternatives);
-    if (pending.setNorthUp != null) window.setNorthUp(pending.setNorthUp);
-    if (pending.setFollow != null) window.setFollow(pending.setFollow);
-    if (pending.updateCamera) window.updateCamera(...pending.updateCamera);
-    if (pending.setRouteOverview) window.setRouteOverview(...pending.setRouteOverview);
-    if (pending.onHostResume) window.onHostResume();
 }
 
 // WebGL availability probe. Each backend applies its own policy: maplibre-gl 6
@@ -443,8 +340,8 @@ export function webglRenderer(): string {
 // cost CPU) on a page that has nothing to animate, whereas a burst of thirty
 // every ten seconds is a ~10% duty cycle that still catches a renderer that
 // has fallen to one frame per second.
-const FRAME_SAMPLE_PERIOD_MS = 10_000;
-const FRAME_SAMPLE_FRAMES = 30;
+export const FRAME_SAMPLE_PERIOD_MS = 10_000;
+export const FRAME_SAMPLE_FRAMES = 30;
 
 // The median and worst of a run of frame intervals, as the `frames` event
 // detail the host parses: "median=<ms>,worst=<ms>,samples=<n>".

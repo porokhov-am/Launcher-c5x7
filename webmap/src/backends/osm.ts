@@ -1,9 +1,8 @@
 // OSM / MapLibre backend module, dynamically imported by main.ts when the
 // host loads index.html?backend=osm. Owns the MapLibre instance and the
 // OSM-only style bridge (setStyleUrl / setFeatures with the ACCENT recolour
-// palette and the 3D-buildings / terrain injection, setRoute / clearRoute for
-// the route line) and the long press that picks a destination; the follow
-// camera and chevron come from the shared follow-camera engine.
+// palette and the 3D-buildings / terrain injection); the follow camera and
+// chevron come from the shared follow-camera engine.
 // MapLibre 6 is ESM-only and publishes no default export, so the classes come in
 // by name. `MapLibreMap` is the library's own alias for its `Map` export, which
 // would otherwise shadow the global `Map`.
@@ -18,22 +17,18 @@ import "maplibre-gl/dist/maplibre-gl.css";
 // stays blank. Neither tsc nor the lint/test pass can catch it.
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import type { PageReporter, PendingBridgeCalls } from "../bridge";
-import { errorMessage, replayPendingCalls, webglRenderer, webglSupport } from "../bridge";
+import { webglRenderer, webglSupport } from "../bridge";
 import { chevronHandles } from "../chevron";
 import { createFollowEngine } from "../follow-camera";
-import { createNoTileWatchdog, createStyleLoadWatchdog, initFailureDetail } from "../load-outcome";
+import { createNoTileWatchdog, createStyleLoadWatchdog } from "../load-outcome";
 import { requestStatusOf } from "../request-status";
-import type { RouteAlternatives, RouteLine } from "../route";
 import {
     type AccentColors,
     injectFeatures,
-    NON_TILE_HOST_SOURCE_IDS,
     rewriteHost,
+    TERRAIN_SOURCE_ID,
     UPSTREAM_TILE_HOST,
 } from "../style";
-import { installLongPress } from "./osm-long-press";
-import { installRoutes } from "./osm-routes";
-import { createStyleFade } from "./osm-style-fade";
 
 setWorkerUrl(maplibreWorkerUrl);
 
@@ -56,6 +51,10 @@ declare global {
 }
 
 const DEFAULT_STYLE_URL = `${UPSTREAM_TILE_HOST}/styles/positron`;
+
+// Cross-fade timing for a style swap — see applyStyleWithFade.
+const STYLE_FADE_MS = 500;
+const STYLE_FADE_MAX_WAIT_MS = 4000;
 
 // Grace period for both outcome-gated fatals (the style-load and no-tile
 // watchdogs in load-outcome.ts): long enough that a slow-but-healthy first
@@ -98,10 +97,7 @@ export function init(reporter: PageReporter, pending: PendingBridgeCalls): void 
         // Theme-tracked 3D extrusion colour, set by setFeatures alongside the
         // toggle.
         buildingColor: "",
-        // The host's route line (setRoute), or none.
-        route: null as RouteLine | null,
-        // The other routes on the host's choice card (setRouteAlternatives), or none.
-        routeAlternatives: null as RouteAlternatives | null,
+        styleFadeGen: 0,
     };
 
     try {
@@ -153,7 +149,8 @@ export function init(reporter: PageReporter, pending: PendingBridgeCalls): void 
 
         const noTileWatchdog = createNoTileWatchdog({
             tileHost,
-            ignoredSourceIds: NON_TILE_HOST_SOURCE_IDS,
+            // The terrain DEM comes from its own host, not the tile host.
+            ignoredSourceIds: [TERRAIN_SOURCE_ID],
             graceMs: LOAD_FATAL_GRACE_MS,
             styleLoaded: styleWatchdog.styleLoaded,
             reporter,
@@ -181,25 +178,98 @@ export function init(reporter: PageReporter, pending: PendingBridgeCalls): void 
         });
 
         function applyStyle(): void {
-            liveMap.setStyle(state.currentStyleUrl, {
-                transformStyle: (_previous, next) =>
-                    injectFeatures(next, {
-                        buildings: state.buildings,
-                        terrain: state.terrain,
-                        accent: state.accentColors,
-                        buildingColor: state.buildingColor,
-                        terrainUrl: terrainUrl,
-                        route: state.route,
-                        routeAlternatives: state.routeAlternatives,
-                    }),
-            });
-            // Only from here do tiles belong to the swapped-in style.
-            noTileWatchdog.onStyleApplied();
+            if (state.currentStyleUrl) {
+                liveMap.setStyle(state.currentStyleUrl, {
+                    transformStyle: (_previous, next) =>
+                        injectFeatures(next, {
+                            buildings: state.buildings,
+                            terrain: state.terrain,
+                            accent: state.accentColors,
+                            buildingColor: state.buildingColor,
+                            terrainUrl: terrainUrl,
+                        }),
+                });
+                // Only from here do tiles belong to the swapped-in style.
+                noTileWatchdog.onStyleApplied();
+            }
         }
 
-        // The cross-faded style swap (osm-style-fade.ts): capture, deferred
-        // applyStyle, fade on the first loaded render.
-        const applyStyleWithFade = createStyleFade(liveMap, log, applyStyle);
+        // Cross-fade a style swap: capture the outgoing style's last frame
+        // from the GL canvas, pin it over the map, apply the new style, then
+        // fade the capture out once the new style has loaded and presented a
+        // frame. A timeout guard fades anyway so a style that never loads
+        // (offline) cannot pin the stale capture; the generation counter lets
+        // a rapid second swap cancel the first swap's pending callbacks.
+        function applyStyleWithFade(): void {
+            // Nothing rendered yet (initial load): swap without a fade.
+            if (!liveMap.isStyleLoaded()) {
+                applyStyle();
+                return;
+            }
+            state.styleFadeGen += 1;
+            const gen = state.styleFadeGen;
+            const el = document.getElementById("style-fade");
+            const img = el?.querySelector("img");
+            if (!el || !(img instanceof HTMLImageElement)) {
+                // #style-fade and its <img> are committed in index.html; a
+                // missing node is a build error, not a runtime state. This
+                // function has no surrounding try, so skip the cross-fade
+                // (apply directly) rather than throw.
+                log("style-fade nodes missing; applying style without fade");
+                applyStyle();
+                return;
+            }
+            // The GL buffer is only valid synchronously inside a render
+            // event, so the capture happens there (no preserveDrawingBuffer
+            // cost) — but the style swap itself is deferred OUT of the render
+            // loop: a setStyle issued mid-render leaves the presented frame
+            // stale on a static camera, so the new scheme only appeared as
+            // the camera moved.
+            liveMap.once("render", () => {
+                if (gen !== state.styleFadeGen) return;
+                try {
+                    img.src = liveMap.getCanvas().toDataURL("image/jpeg", 0.85);
+                    el.style.transition = "none";
+                    el.style.opacity = "1";
+                    el.style.display = "block";
+                } catch (e) {
+                    log(`style-fade capture failed: ${e instanceof Error ? e.message : String(e)}`);
+                }
+                setTimeout(() => {
+                    if (gen !== state.styleFadeGen) return;
+                    applyStyle();
+                    const fade = { done: false };
+                    const fadeOut = (): void => {
+                        if (fade.done || gen !== state.styleFadeGen) return;
+                        fade.done = true;
+                        // Detach here too: the MAX_WAIT timeout path reaches
+                        // fadeOut without going through `check`, so the
+                        // render listener would otherwise leak for the page
+                        // lifetime when a style never loads (offline).
+                        liveMap.off("render", check);
+                        el.style.transition = `opacity ${STYLE_FADE_MS}ms ease`;
+                        el.style.opacity = "0";
+                        setTimeout(() => {
+                            if (gen === state.styleFadeGen) el.style.display = "none";
+                        }, STYLE_FADE_MS + 100);
+                    };
+                    // Fade once the swapped-in style has loaded and a frame
+                    // with it has been rendered (the same readiness signal the
+                    // host uses); "idle" would be nicer but never fires while
+                    // the GPS camera keeps easing.
+                    const check = (): void => {
+                        // Superseded swap, or the new style has presented a
+                        // frame: fadeOut() runs the off("render", check)
+                        // teardown in both cases.
+                        if (gen !== state.styleFadeGen || liveMap.isStyleLoaded()) fadeOut();
+                    };
+                    liveMap.on("render", check);
+                    setTimeout(fadeOut, STYLE_FADE_MAX_WAIT_MS);
+                    liveMap.triggerRepaint();
+                }, 0);
+            });
+            liveMap.triggerRepaint();
+        }
 
         const engine = createFollowEngine({
             reporter,
@@ -214,9 +284,6 @@ export function init(reporter: PageReporter, pending: PendingBridgeCalls): void 
                     .setLngLat(lngLat)
                     .addTo(liveMap),
         });
-
-        // The long press that picks a destination (osm-long-press.ts).
-        installLongPress(liveMap, report);
 
         window.updateCamera = engine.updateCamera;
         window.setFollow = engine.setFollow;
@@ -291,18 +358,21 @@ export function init(reporter: PageReporter, pending: PendingBridgeCalls): void 
             state.buildingColor = buildingColor || "";
             applyStyleWithFade();
         };
-        // The route line and the other routes (osm-routes.ts): setRoute,
-        // clearRoute, setRouteAlternatives and clearRouteAlternatives.
-        installRoutes(liveMap, engine, log, state);
-        window.setRouteOverview = engine.setRouteOverview;
-        window.clearRouteOverview = engine.clearRouteOverview;
 
         // Replay any bridge calls the boot stubs recorded before this module
-        // loaded.
-        replayPendingCalls(pending);
+        // loaded. Order mirrors the host's push sequence.
+        if (pending.setStyleUrl) window.setStyleUrl(...pending.setStyleUrl);
+        if (pending.setFeatures) window.setFeatures(...pending.setFeatures);
+        if (pending.setNorthUp != null) window.setNorthUp(pending.setNorthUp);
+        if (pending.setFollow != null) window.setFollow(pending.setFollow);
+        if (pending.updateCamera) window.updateCamera(...pending.updateCamera);
+        if (pending.onHostResume) window.onHostResume();
     } catch (e) {
-        log(`exception:${errorMessage(e)}`);
+        log(`exception:${e instanceof Error ? e.message : String(e)}`);
         // The map object never came up; this page will stay blank forever.
-        report("fatal", initFailureDetail(e));
+        report(
+            "fatal",
+            `map-init-exception: ${e instanceof Error ? e.message : String(e)}`.slice(0, 200),
+        );
     }
 }
