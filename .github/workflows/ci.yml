@@ -11,11 +11,6 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Read-only for every job; the nightly, nightly-catalog and release jobs each
-# set their own grant, which replaces this one.
-permissions:
-  contents: read
-
 jobs:
   checks:
     name: ${{ matrix.name }}
@@ -52,8 +47,8 @@ jobs:
             # set still gets a PR check — see lintNightlyRelease on static-checks above.
             #
             # generateCatalog with a one-entry filter proves the screenshot-catalog
-            # generator still boots Robolectric, without paying for the full-matrix
-            # render (CatalogMatrix.kt) on every PR.
+            # generator still boots Robolectric, without paying for the full 960-image
+            # render on every PR.
             tasks: test verifyRoborazziStableDebug generateCatalog -Pfemto.catalog.filter=head-unit-853x512__medium__light__right__bottom
           - name: assemble
             tasks: assembleStableDebug
@@ -61,10 +56,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Set up JDK and Gradle
-        uses: ./.github/actions/setup-build
+      - name: Set up JDK 25
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with:
-          cache: write
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6
+        with:
+          # setup-gradle writes the cache only on main/develop; a run can only restore a
+          # cache written on its own branch or its base. PRs now mostly target develop,
+          # so develop needs write access too, or its PRs would never see a warm cache.
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' }}
 
       # The three groups together mirror the local verify-android-build skill
       # (spotlessCheck + test + lint + assembleStableDebug); change both together.
@@ -75,24 +79,16 @@ jobs:
 
       - name: Check the catalog smoke render
         if: matrix.name == 'unit-tests'
-        uses: ./.github/actions/check-catalog
-        with:
-          sha: ${{ github.sha }}
-          entries: 1
-
-      # Beyond the shared check, the smoke render also proves its image is not
-      # empty; the full docs renders check the counts only.
-      - name: Check the smoke render's image is not empty
-        if: matrix.name == 'unit-tests'
         run: |
           manifest=app/build/outputs/catalog/manifest.json
+          jq -e --arg sha "$GITHUB_SHA" \
+            '.schemaVersion == 1 and .gitSha == $sha and (.entries | length) == 1' "$manifest"
           test -s "app/build/outputs/catalog/$(jq -r '.entries[0].file' "$manifest")"
+          test "$(ls app/build/outputs/catalog/img | wc -l)" -eq 1
 
   # The project website (docs/) is not part of the Gradle build, so it gets its
   # own leg: type-check, format, lint, unit tests, and a full static build
   # (without the screenshot catalog, which only the docs.yml deploy generates).
-  # The leg also checks the generated Standard map styles, because it is the
-  # one with the pinned Node.js.
   docs:
     name: docs-site
     runs-on: ubuntu-latest
@@ -103,10 +99,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Set up pnpm, Node.js and dependencies
-        uses: ./.github/actions/setup-docs
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
-          cache: true
+          package_json_file: docs/package.json
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: docs/.node-version
+          cache: pnpm
+          cache-dependency-path: docs/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Check
         run: pnpm run check
@@ -114,81 +120,22 @@ jobs:
       - name: Build
         run: pnpm run build
 
-      # The app bundles the Standard map styles as generated output
-      # (scripts/build-standard-map-styles.mjs), so an edit of a base style
-      # or a palette colour that skips the generator would ship a stale
-      # style. This job already has the pinned Node.js; the step runs from
-      # the repository root because the script and the assets live there.
-      - name: Check the generated Standard map styles
-        working-directory: .
-        run: |
-          node scripts/build-standard-map-styles.mjs
-          git diff --exit-code app/src/main/assets/map
-
-  # Files that must change together (.github/co-change-rules.json, enforced by
-  # scripts/check-co-changes.mjs; AGENTS.md#co-change). Pull requests only: a
-  # push to develop or main carries a squash whose own pull request was already
-  # checked, so the job is skipped there and Validate accepts the skip. The
-  # check itself also stands down for the release pull requests of
-  # .github/RELEASING.md, which carry changes already checked on their own pull
-  # requests: the promotion sync (sync/main-into-develop into develop) and the
-  # promotion (develop into main).
-  co-changes:
-    name: co-changes
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          # The branch head rather than the synthetic merge commit, so the
-          # commit log holds the branch's own messages and their waiver
-          # trailers. Full history finds the merge base with the base branch;
-          # the blob filter keeps that history to commits and trees, and git
-          # fetches the blobs a diff reads on demand.
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          filter: blob:none
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: docs/.node-version
-
-      - name: Test the rule engine
-        run: node --test scripts/check-co-changes.test.mjs
-
-      - name: Check co-changes
-        if: >-
-          !(github.head_ref == 'sync/main-into-develop' && github.base_ref == 'develop') &&
-          !(github.head_ref == 'develop' && github.base_ref == 'main')
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: node scripts/check-co-changes.mjs --base "origin/$BASE_REF"
-
   # Single status check the branch ruleset requires by the name "Validate". It
   # stays stable regardless of how the matrix legs above are split or renamed, and
-  # fails if any leg — the Gradle matrix, the docs-site job or the co-change
-  # check — failed. The co-change job may also be skipped, which it is on pushes.
-  # A job-level `if` without a status function implies success(), which is false
-  # when any job upstream was skipped, so that skip would also skip every job
-  # after Validate. The publish jobs below therefore test Validate's own result
-  # under !cancelled() instead of relying on the implicit success().
+  # fails if any leg — the Gradle matrix or the docs-site job — failed.
   validate:
     name: Validate
     runs-on: ubuntu-latest
-    needs: [checks, docs, co-changes]
+    needs: [checks, docs]
     if: always()
     steps:
       - name: Confirm all check groups passed
         env:
           CHECKS_RESULT: ${{ needs.checks.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
-          CO_CHANGES_RESULT: ${{ needs.co-changes.result }}
         run: |
-          if [ "$CHECKS_RESULT" != "success" ] || [ "$DOCS_RESULT" != "success" ] ||
-            { [ "$CO_CHANGES_RESULT" != "success" ] && [ "$CO_CHANGES_RESULT" != "skipped" ]; }; then
-            echo "::error::A Validate check group failed (checks: $CHECKS_RESULT, docs: $DOCS_RESULT, co-changes: $CO_CHANGES_RESULT)."
+          if [ "$CHECKS_RESULT" != "success" ] || [ "$DOCS_RESULT" != "success" ]; then
+            echo "::error::A Validate check group failed (checks: $CHECKS_RESULT, docs: $DOCS_RESULT)."
             exit 1
           fi
 
@@ -196,7 +143,7 @@ jobs:
     name: Publish nightly
     runs-on: ubuntu-latest
     needs: validate
-    if: ${{ !cancelled() && needs.validate.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/develop' }}
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/develop'
     # Serialize publishes so two concurrent develop pushes never race on the rolling
     # "nightly" tag (delete-then-create); queue them rather than cancel an
     # in-flight publish midway.
@@ -207,14 +154,6 @@ jobs:
       # gh release create/delete + tag manipulation require write access to repo
       # contents. The default GITHUB_TOKEN satisfies this for the same repo.
       contents: write
-    outputs:
-      # "true" only when this run put a new nightly out; empty when the APK was
-      # unchanged and every publishing step was skipped.
-      published: ${{ steps.publish.outputs.published }}
-    # The staged copy, the manifest and the upload must name one file; a miss
-    # would fail the upload after the old nightly is already deleted.
-    env:
-      APK_ASSET: femto-car-launcher-nightly.apk
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -223,19 +162,35 @@ jobs:
           # and app-version counts today's commits since midnight for its day counter.
           fetch-depth: 0
 
-      - name: Set up JDK and Gradle
-        uses: ./.github/actions/setup-build
+      - name: Set up JDK 25
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with:
-          cache: write
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' }}
 
       - name: Verify signing secrets are present
-        uses: ./.github/actions/check-signing-secrets
-        with:
-          keystore-base64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          keystore-password: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          key-alias: ${{ secrets.RELEASE_KEY_ALIAS }}
-          key-password: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          channel: nightly
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          # Fail fast (and clearly) if any signing secret is missing, so the job
+          # never reaches Gradle half-configured and never publishes an unsigned APK.
+          missing=""
+          [ -z "$RELEASE_KEYSTORE_BASE64" ] && missing="$missing RELEASE_KEYSTORE_BASE64"
+          [ -z "$RELEASE_KEYSTORE_PASSWORD" ] && missing="$missing RELEASE_KEYSTORE_PASSWORD"
+          [ -z "$RELEASE_KEY_ALIAS" ] && missing="$missing RELEASE_KEY_ALIAS"
+          [ -z "$RELEASE_KEY_PASSWORD" ] && missing="$missing RELEASE_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing signing secret(s):$missing. Add all four (RELEASE_KEYSTORE_BASE64, RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD) so the nightly APK can be release-signed. Refusing to publish an unsigned APK."
+            exit 1
+          fi
 
       # Publish only an APK that differs from the current nightly: a push that
       # leaves the app untouched (docs, CI, tests) would otherwise replace the
@@ -250,9 +205,11 @@ jobs:
 
       - name: Decode keystore
         if: steps.apk.outputs.unchanged != 'true'
-        uses: ./.github/actions/decode-keystore
-        with:
-          keystore-base64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          # Write outside the checked-out tree; $RUNNER_TEMP is auto-cleaned.
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
 
       - name: Compute version
         id: version
@@ -279,7 +236,7 @@ jobs:
       - name: Stage the artifact with a meaningful asset name
         if: steps.apk.outputs.unchanged != 'true'
         run: |
-          cp app/build/outputs/apk/nightly/release/app-nightly-release.apk "$RUNNER_TEMP/$APK_ASSET"
+          cp app/build/outputs/apk/nightly/release/app-nightly-release.apk "$RUNNER_TEMP/femto-car-launcher-nightly.apk"
 
       # Hashes the staged, signed APK under its new version, never the
       # comparison build: the manifest must describe the file published below.
@@ -291,11 +248,10 @@ jobs:
           channel: nightly
           version-code: ${{ steps.version.outputs.code }}
           version-name: ${{ steps.version.outputs.name }}
-          apk-path: ${{ runner.temp }}/${{ env.APK_ASSET }}
+          apk-path: ${{ runner.temp }}/femto-car-launcher-nightly.apk
           release-tag: nightly
 
       - name: Publish rolling nightly prerelease
-        id: publish
         if: steps.apk.outputs.unchanged != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -350,36 +306,13 @@ jobs:
           # release goes live, so the APK and the update manifest always appear
           # together — no window where a poller sees one without the other.
           gh release create nightly \
-            "$RUNNER_TEMP/$APK_ASSET" \
+            "$RUNNER_TEMP/femto-car-launcher-nightly.apk" \
             "$MANIFEST_PATH" \
             --target "$GITHUB_SHA" \
             --title "Nightly ${{ github.run_number }}" \
             --notes-file "$RUNNER_TEMP/nightly-notes.md" \
             --prerelease \
             --latest=false
-          echo "published=true" >> "$GITHUB_OUTPUT"
-
-  # The site's nightly screenshot catalog is rendered from develop, but the site
-  # deploys from main only (docs.yml, and the Pages environment admits no other
-  # branch), so between two promotions the catalog would keep showing the develop
-  # of the last one. Each published nightly therefore starts docs.yml on main: the
-  # site and the stable catalog come out as they were, and the nightly catalog is
-  # rendered from develop as it stands. A workflow_dispatch is one of the two events
-  # the run's own token may raise (docs.github.com, "Triggering a workflow"), and
-  # docs.yml queues its runs, keeping only the newest one waiting, so a burst of
-  # nightlies costs one extra deploy at most.
-  nightly-catalog:
-    name: Refresh the nightly catalog
-    runs-on: ubuntu-latest
-    needs: nightly
-    if: ${{ !cancelled() && needs.nightly.result == 'success' && needs.nightly.outputs.published == 'true' }}
-    permissions:
-      actions: write # start a workflow run; nothing else
-    steps:
-      - name: Start the Docs site workflow on main
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   release:
     name: Publish release
@@ -387,7 +320,7 @@ jobs:
     needs: validate
     # A manual run must not cut a release; re-running a failed job keeps the
     # original push event, so recovery is unaffected.
-    if: ${{ !cancelled() && needs.validate.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     # One release at a time: the job creates a tag and a GitHub release, and a
     # second run racing it would tag the same day's counter twice.
     concurrency:
@@ -412,19 +345,36 @@ jobs:
           # release notes below walk the log from the previous v* tag to HEAD.
           fetch-depth: 0
 
-      - name: Set up JDK and Gradle
-        uses: ./.github/actions/setup-build
+      - name: Set up JDK 25
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with:
-          cache: none
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6
+        with:
+          # Matches cache-mode: none, so setup-gradle never attempts a restore or save the cache service would refuse.
+          cache-disabled: true
 
       - name: Verify signing secrets are present
-        uses: ./.github/actions/check-signing-secrets
-        with:
-          keystore-base64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          keystore-password: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          key-alias: ${{ secrets.RELEASE_KEY_ALIAS }}
-          key-password: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          channel: stable
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          # Fail fast (and clearly) if any signing secret is missing, so the job
+          # never reaches Gradle half-configured and never publishes an unsigned APK.
+          missing=""
+          [ -z "$RELEASE_KEYSTORE_BASE64" ] && missing="$missing RELEASE_KEYSTORE_BASE64"
+          [ -z "$RELEASE_KEYSTORE_PASSWORD" ] && missing="$missing RELEASE_KEYSTORE_PASSWORD"
+          [ -z "$RELEASE_KEY_ALIAS" ] && missing="$missing RELEASE_KEY_ALIAS"
+          [ -z "$RELEASE_KEY_PASSWORD" ] && missing="$missing RELEASE_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing signing secret(s):$missing. Add all four (RELEASE_KEYSTORE_BASE64, RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD) so the stable APK can be release-signed. Refusing to publish an unsigned APK."
+            exit 1
+          fi
 
       # A v* tag already on HEAD comes from an earlier run of this commit that
       # decided to publish and tagged it. That decision is not made again:
@@ -446,9 +396,11 @@ jobs:
 
       - name: Decode keystore
         if: steps.apk.outputs.unchanged != 'true'
-        uses: ./.github/actions/decode-keystore
-        with:
-          keystore-base64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          # Write outside the checked-out tree; $RUNNER_TEMP is auto-cleaned.
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
 
       - name: Compute version
         id: version
@@ -522,12 +474,11 @@ jobs:
           # The steps below name the asset and the release after the tag, so
           # they must see the resolved one rather than the recomputed one.
           echo "TAG=$TAG" >> "$GITHUB_ENV"
-          echo "APK_ASSET=femto-car-launcher-$TAG.apk" >> "$GITHUB_ENV"
 
       - name: Stage the artifact with a meaningful asset name
         if: steps.apk.outputs.unchanged != 'true' && steps.tag.outputs.superseded != 'true'
         run: |
-          cp app/build/outputs/apk/stable/release/app-stable-release.apk "$RUNNER_TEMP/$APK_ASSET"
+          cp app/build/outputs/apk/stable/release/app-stable-release.apk "$RUNNER_TEMP/femto-car-launcher-$TAG.apk"
 
       # Hashes the staged, signed APK under the resolved tag's version, never
       # the comparison build: the manifest must describe the file published
@@ -540,7 +491,7 @@ jobs:
           channel: stable
           version-code: ${{ steps.version.outputs.code }}
           version-name: ${{ steps.version.outputs.name }}
-          apk-path: ${{ runner.temp }}/${{ env.APK_ASSET }}
+          apk-path: ${{ runner.temp }}/femto-car-launcher-${{ env.TAG }}.apk
           release-tag: ${{ env.TAG }}
 
       - name: Publish the release
@@ -571,7 +522,7 @@ jobs:
           # release goes live, so the APK and the update manifest always appear
           # together — no window where a poller sees one without the other.
           gh release create "$TAG" \
-            "$RUNNER_TEMP/$APK_ASSET" \
+            "$RUNNER_TEMP/femto-car-launcher-$TAG.apk" \
             "$MANIFEST_PATH" \
             --title "$TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \

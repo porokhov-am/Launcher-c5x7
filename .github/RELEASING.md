@@ -6,8 +6,8 @@ Femto Car Launcher publishes two channels, both built and published by [`ci.yml`
 
 | Channel | Publishes on | What ships | Application ID |
 | --- | --- | --- | --- |
-| `nightly` | every push to `develop` that changes the APK | a rolling `nightly` prerelease (replaces the previous one), asset `femto-car-launcher-nightly.apk` | `io.github.seijikohara.femto.nightly` |
-| `stable` | every push to `main` that changes the APK | a new dated GitHub release, asset `femto-car-launcher-v<version>.apk` | `io.github.seijikohara.femto` |
+| `nightly` | every push to `develop` that changes the APK | a rolling `nightly` prerelease (replaces the previous one), asset `femto-car-launcher-nightly.apk` | `ru.psa.launcher.home.nightly` |
+| `stable` | every push to `main` that changes the APK | a new dated GitHub release, asset `femto-car-launcher-v<version>.apk` | `ru.psa.launcher.home` |
 
 Both are release-signed APKs, not an Android App Bundle: sideloading from the GitHub release onto AI boxes, Android head units and car-mounted phones is the only distribution channel. Google Play generates and signs the APKs from an app bundle, so no on-device installer can open an app bundle. The two application IDs mean both channels install at once — see [`AGENTS.md`, Git conventions](../AGENTS.md#git-conventions).
 

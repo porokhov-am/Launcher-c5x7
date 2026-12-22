@@ -9,10 +9,6 @@ name: Record screenshots
 on:
   workflow_dispatch:
 
-# The job only checks out and uploads an artifact; neither needs more.
-permissions:
-  contents: read
-
 jobs:
   record:
     name: Record goldens
@@ -21,10 +17,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Set up JDK and Gradle
-        uses: ./.github/actions/setup-build
+      - name: Set up JDK 25
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with:
-          cache: write
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/develop' }}
 
       - name: Record goldens
         run: ./gradlew recordRoborazziStableDebug --stacktrace
