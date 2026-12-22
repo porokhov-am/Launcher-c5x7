@@ -104,7 +104,7 @@ val releaseKeystorePath: String? = System.getenv("RELEASE_KEYSTORE_PATH")
 
 // JUnit category of the screenshot-catalog generator: excluded from the unit
 // test tasks, included only by generateCatalog (both below).
-val catalogCategory = "ru.psa.launcher.home.catalog.CatalogGeneration"
+val catalogCategory = "io.github.seijikohara.femto.catalog.CatalogGeneration"
 
 spotless {
     val ktlintVersion = libs.versions.ktlint.get()
@@ -120,7 +120,10 @@ spotless {
 }
 
 android {
-    namespace = "ru.psa.launcher.home"
+    // Namespace stays on the upstream package: R/BuildConfig are generated
+    // here, and all 400+ Kotlin sources import them from this package. Our
+    // identity lives in applicationId only (and in the docs).
+    namespace = "io.github.seijikohara.femto"
     // compileSdk 37: androidx.core(-ktx) 1.19.0 requires compiling against API 37+.
     // minSdk stays 33 (Android 13) and targetSdk stays 36 — only the compile
     // target advances, not the supported-device floor or the runtime opt-in.
