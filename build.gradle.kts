@@ -14,9 +14,7 @@ spotless {
         // unpacks pnpm (which ships its own Markdown and script files).
         // **/.claude/worktrees/** excludes other branches' checked-out trees:
         // repo hygiene so spotlessApply never rewrites a foreign working copy.
-        // **/node_modules/** is :app:pnpmInstall's output; scanning it would read
-        // another task's output without a declared dependency.
-        targetExclude("**/build/**", "**/.gradle/**", "**/node_modules/**", "**/.claude/worktrees/**")
+        targetExclude("**/build/**", "**/.gradle/**", "**/.claude/worktrees/**")
         ktlint(ktlintVersion)
     }
     format("markdown") {
