@@ -38,3 +38,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "Femto Car Launcher"
 include(":app")
+// BRouter routing engine: vendored unmodified (README.md names the upstream
+// tag and commit) and built from source as one java-library; BRouterEngine.kt
+// is the sole consumer of its btools types.
+include(":brouter")
