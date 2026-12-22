@@ -9,8 +9,7 @@ import satteriRepoLinks from "./src/lib/satteri-repo-links";
 import siteBase from "./site.base.json" with { type: "json" };
 
 // site + base come from site.base.json, the one home of the GitHub Pages
-// address (scripts/check-dist-links.ts reads the same file); the repository URL
-// lives there too.
+// address (scripts/check-dist-links.ts reads the same file).
 export default defineConfig({
     site: siteBase.site,
     base: siteBase.base,
@@ -43,7 +42,8 @@ export default defineConfig({
                 // Order matters: repo links first (they may yield a root-relative
                 // route), then the base prefix.
                 satteriRepoLinks({
-                    repoBlobBase: `${siteBase.repository}/blob/main/`,
+                    repoBlobBase:
+                        "https://github.com/seijikohara/femto-car-launcher/blob/main/",
                     routes: {
                         "README.md": "/",
                         "PRIVACY.md": "/privacy/",
