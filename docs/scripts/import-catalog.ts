@@ -64,15 +64,16 @@ export interface SiteManifest {
     schemaVersion: typeof CATALOG_SCHEMA_VERSION;
     generatedAt: string;
     gitSha: string;
+    thumbWidth: number;
     axes: Axis[];
     entries: SiteEntry[];
 }
 
-// Lossy WebP: the full matrix of lossless frames would weigh ~800 MB against GitHub Pages'
+// Lossy WebP: 960 lossless frames would weigh ~800 MB against GitHub Pages'
 // 1 GB site limit; UI screenshots at q85 stay visually clean at ~150 KB.
-const FULL_QUALITY = 85;
+export const FULL_QUALITY = 85;
 export const THUMB_WIDTH = 480;
-const THUMB_QUALITY = 75;
+export const THUMB_QUALITY = 75;
 // sharp is libvips-backed and multi-threaded per call; a handful of concurrent
 // files keeps the CPU busy without exhausting file handles.
 const CONCURRENCY = 4;
@@ -85,9 +86,7 @@ const isGeneratorEntry = (value: unknown): value is GeneratorEntry =>
     isNumber(value.heightDp) &&
     isStringRecord(value.values);
 
-export const isGeneratorManifest = (
-    value: unknown,
-): value is GeneratorManifest =>
+const isGeneratorManifest = (value: unknown): value is GeneratorManifest =>
     isRecord(value) &&
     isNumber(value.schemaVersion) &&
     isString(value.generatedAt) &&
@@ -95,15 +94,16 @@ export const isGeneratorManifest = (
     isArrayOf(value.axes, isAxis) &&
     isArrayOf(value.entries, isGeneratorEntry);
 
-const missingImages = (
+export const missingImages = (
     manifest: GeneratorManifest,
     inputDir: string,
+    exists: (path: string) => boolean,
 ): string[] =>
     manifest.entries
-        .filter((entry) => !existsSync(join(inputDir, entry.file)))
+        .filter((entry) => !exists(join(inputDir, entry.file)))
         .map((entry) => entry.id);
 
-const toSiteEntry = (
+export const toSiteEntry = (
     entry: GeneratorEntry,
     size: { width: number; height: number },
 ): SiteEntry => ({
@@ -191,7 +191,7 @@ export async function importCatalog(
         throw new Error(
             `import-catalog: ${manifestPath} does not match the generator manifest shape`,
         );
-    const missing = missingImages(manifest, inputDir);
+    const missing = missingImages(manifest, inputDir, existsSync);
     // The generator writes the manifest before it renders, so a partial run lists
     // entries that have no image; shipping those would be a broken catalog.
     if (missing.length > 0)
@@ -210,6 +210,7 @@ export async function importCatalog(
         schemaVersion: CATALOG_SCHEMA_VERSION,
         generatedAt: manifest.generatedAt,
         gitSha: manifest.gitSha,
+        thumbWidth: THUMB_WIDTH,
         axes: manifest.axes,
         entries,
     };

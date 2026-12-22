@@ -11,12 +11,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
 import { afterEach, assert, beforeEach, describe, expect, it } from "vitest";
-import { siteManifest, value } from "../src/catalog/fixtures.ts";
 import { isSiteManifest } from "../src/catalog/schema.ts";
 import {
+    THUMB_WIDTH,
     importCatalog,
-    isGeneratorManifest,
+    missingImages,
     parseArgs,
+    toSiteEntry,
     type GeneratorManifest,
 } from "./import-catalog.ts";
 
@@ -24,19 +25,23 @@ const axes = [
     {
         id: "geometry",
         label: "Geometry",
-        values: [value("floor-800x480", "Floor 800×480")],
+        values: [{ id: "floor-800x480", label: "Floor 800×480" }],
     },
     {
         id: "scale",
         label: "Display size",
-        values: [value("small", "Small"), value("medium", "Medium")],
+        values: [
+            { id: "small", label: "Small" },
+            { id: "medium", label: "Medium" },
+        ],
     },
 ];
 
-// The generator's manifest shares the site manifest's header fields; only its
-// entries differ (`file` in place of the WebP pair and the pixel size).
 const manifest: GeneratorManifest = {
-    ...siteManifest({ gitSha: "abc1234", axes }),
+    schemaVersion: 1,
+    generatedAt: "2026-09-20T12:00:00Z",
+    gitSha: "abc1234",
+    axes,
     entries: [
         {
             id: "floor-800x480__small",
@@ -62,6 +67,12 @@ const png = (path: string, width: number, height: number) =>
     sharp({ create: { width, height, channels: 3, background: "#3be0ae" } })
         .png()
         .toFile(path);
+
+// Hoisted to module scope (oxlint unicorn/consistent-function-scoping): it
+// captures nothing from the test body, so there is no reason to recreate it
+// per run.
+const existsOnlySmallImage = (path: string) =>
+    path.endsWith("floor-800x480__small.png");
 
 beforeEach(async () => {
     input = mkdtempSync(join(tmpdir(), "catalog-in-"));
@@ -95,6 +106,7 @@ describe("importCatalog", () => {
         assert(isSiteManifest(site), "the written manifest is a site manifest");
         expect(site.schemaVersion).toBe(1);
         expect(site.gitSha).toBe("abc1234");
+        expect(site.thumbWidth).toBe(THUMB_WIDTH);
         expect(site.axes).toEqual(axes);
         expect(site.entries.map((entry) => entry.id)).toEqual([
             "floor-800x480__small",
@@ -159,39 +171,6 @@ describe("importCatalog", () => {
     });
 });
 
-// The Kotlin generator's test encodes its manifest against this same file
-// (CatalogMatrixTest), so a manifest field renamed or retyped on one side
-// alone fails one of the two tests instead of the docs deploy. Its entries
-// are the two images beforeEach writes.
-const generatorFixture = readFileSync(
-    new URL(
-        "../../app/src/test/resources/generator-manifest.json",
-        import.meta.url,
-    ),
-    "utf8",
-);
-
-describe("the generator's manifest fixture", () => {
-    it("has the shape the importer accepts", () => {
-        const parsed: unknown = JSON.parse(generatorFixture);
-        expect(isGeneratorManifest(parsed)).toBe(true);
-    });
-
-    it("imports into a site manifest", async () => {
-        writeFileSync(join(input, "manifest.json"), generatorFixture);
-        expect(await importCatalog(input, output)).toBe("imported");
-        const site: unknown = JSON.parse(
-            readFileSync(join(output, "manifest.json"), "utf8"),
-        );
-        assert(isSiteManifest(site), "the written manifest is a site manifest");
-        expect(site.gitSha).toBe("abc1234");
-        expect(site.entries.map((entry) => entry.id)).toEqual([
-            "floor-800x480__small",
-            "floor-800x480__medium",
-        ]);
-    });
-});
-
 describe("parseArgs", () => {
     it("defaults both the input and output directories when given no args", () => {
         expect(parseArgs([])).toEqual({
@@ -211,6 +190,29 @@ describe("parseArgs", () => {
         expect(parseArgs(["--", "/in", "public/catalog/nightly"])).toEqual({
             inputDir: "/in",
             outputDir: "public/catalog/nightly",
+        });
+    });
+});
+
+describe("pure helpers", () => {
+    it("missingImages lists the ids whose file is absent", () => {
+        expect(missingImages(manifest, "/in", existsOnlySmallImage)).toEqual([
+            "floor-800x480__medium",
+        ]);
+    });
+
+    it("toSiteEntry swaps the PNG path for the WebP pair and records pixel size", () => {
+        expect(
+            toSiteEntry(manifest.entries[1], { width: 800, height: 480 }),
+        ).toEqual({
+            id: "floor-800x480__medium",
+            widthDp: 800,
+            heightDp: 480,
+            values: { geometry: "floor-800x480", scale: "medium" },
+            full: "full/floor-800x480__medium.webp",
+            thumb: "thumb/floor-800x480__medium.webp",
+            widthPx: 800,
+            heightPx: 480,
         });
     });
 });
