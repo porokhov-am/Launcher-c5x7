@@ -124,6 +124,27 @@ export const serializeState = (
     return `?${params.toString()}`;
 };
 
+/**
+ * A view state with new rows/cols axes. Values for axes that stay fixed
+ * survive the switch; an axis that leaves the fixed pool loses its entry,
+ * and an axis newly entering it (a former row/col) falls back to its first
+ * value through `fixedFor`. Opening resets: the lightboxed entry may have no
+ * cell in the new slice, and a dialog left open over an absent cell would
+ * read as a broken matrix.
+ */
+export const withAxes = (
+    state: ViewState,
+    manifest: SiteManifest,
+    rows: string,
+    cols: string,
+): ViewState => ({
+    ...state,
+    rows,
+    cols,
+    fixed: fixedFor(manifest, rows, cols, state.fixed),
+    open: null,
+});
+
 export const buildMatrix = (
     manifest: SiteManifest,
     state: ViewState,
@@ -188,3 +209,22 @@ export const neighbourId = (
     }
     return null;
 };
+
+const labelOf = (
+    manifest: SiteManifest,
+    axisId: string,
+    valueId: string,
+): string =>
+    manifest.axes
+        .find((axis) => axis.id === axisId)
+        ?.values.find((value) => value.id === valueId)?.label ?? valueId;
+
+/**
+ * A human-readable caption for an entry: every axis's label:value pair in
+ * manifest order, joined with a middle dot. Serves as the lightbox title
+ * and the cell image's alt text.
+ */
+export const caption = (manifest: SiteManifest, entry: SiteEntry): string =>
+    manifest.axes
+        .map((axis) => labelOf(manifest, axis.id, entry.values[axis.id] ?? ""))
+        .join(" · ");
