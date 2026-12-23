@@ -96,8 +96,7 @@ val endpointDefaults =
         "MAP_TILE_HOST" to "https://tiles.openfreemap.org",
         "MAP_TERRAIN_TILEJSON_URL" to "https://tiles.mapterhorn.com/tilejson.json",
         "UPDATE_FEED_BASE_URL" to "https://github.com/seijikohara/femto-car-launcher/releases",
-    )
-    .mapValues { (name, default) -> localProperties.getProperty(name, default) }
+    ).mapValues { (name, default) -> localProperties.getProperty(name, default) }
 val geocoderBaseUrl = endpointDefaults.getValue("GEOCODER_BASE_URL")
 val geocoderApiKey = endpointDefaults.getValue("GEOCODER_API_KEY")
 val weatherBaseUrl = endpointDefaults.getValue("WEATHER_BASE_URL")
