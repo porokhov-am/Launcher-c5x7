@@ -128,7 +128,11 @@ android {
     // minSdk stays 33 (Android 13) and targetSdk stays 36 — only the compile
     // target advances, not the supported-device floor or the runtime opt-in.
     compileSdk {
-        version = release(37)
+        version = release(37) {
+            // 26.7: current Compose BOM resolves against API 37.1 — upstream Femto
+            // compiles with the same minor level (see upstream AGENTS.md).
+            minorApiLevel = 1
+        }
     }
 
     // Pinned NDK for the native Vulkan trip-flyover renderer (app/src/main/cpp).
@@ -287,6 +291,20 @@ android {
         // dominated CI lint time (~63s combined, vs ~1s for the main sources); test-code
         // lint findings carry little value since tests are not shipped.
         ignoreTestSources = true
+    }
+}
+
+// 26.7: Femto UI sources lean on experimental Material3 APIs (both the plain
+// ExperimentalMaterial3Api surface and the expressive wave). Without these
+// opt-ins every usage is a compile error; unresolved/internal-API failures are
+// a separate versioning issue and are NOT fixed here.
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.addAll(
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3ExpressiveApi",
+            "-opt-in=androidx.compose.foundation.ExperimentalFoundationApi",
+        )
     }
 }
 
