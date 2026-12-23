@@ -38,7 +38,7 @@ class ResourceLanguageTest {
         ReflectionHelpers.setField(
             ApplicationProvider.getApplicationContext<Context>().applicationInfo,
             "localeConfigRes",
-            R.xml._generated_res_locale_config,
+            R.xml.locales_config,
         )
         rule.setContent { Text(stringResource(R.string.music_playing_next).uppercaseInResourceLanguage()) }
 
