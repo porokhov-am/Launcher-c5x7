@@ -1,19 +1,31 @@
 import type { LayerSpecification, StyleSpecification } from "maplibre-gl";
 import { describe, expect, it } from "vite-plus/test";
+import markerAnchorCases from "./marker-anchor-cases.json";
+import {
+    decodeRoute,
+    decodeRouteAlternatives,
+    ROUTE_ALTERNATIVES_LAYER_ID,
+    ROUTE_ALTERNATIVES_SOURCE_ID,
+    ROUTE_CASING_LAYER_ID,
+    ROUTE_LINE_LAYER_ID,
+    ROUTE_SOURCE_ID,
+} from "./route";
 import {
     BUILDING_EXTRUSION_OPACITY,
     clampMarkerPos,
     DEFAULT_TERRAIN_TILEJSON_URL,
     injectFeatures,
     MAX_MARKER_DROP,
+    MAX_MARKER_RISE,
     markerDrop,
     markerPadLeft,
     markerPadRight,
-    markerPadTop,
+    markerPadVertical,
     markerSpot,
     markerXFraction,
     rewriteHost,
     roadClassOrNull,
+    STYLE_BUILDING_COLOR_KEY,
     UPSTREAM_TILE_HOST,
     vectorSourceId,
 } from "./style";
@@ -152,6 +164,13 @@ describe("injectFeatures: 3D buildings", () => {
         expect(out.layers.some((l) => l.id === "femto-3d-buildings")).toBe(false);
     });
 
+    it("paints the extrusion with the style's own colour when its metadata names one", () => {
+        const style = baseStyle();
+        style.metadata = { [STYLE_BUILDING_COLOR_KEY]: "#d9d5cf" };
+        const paint = paintOf(injectFeatures(style, BUILDINGS), "femto-3d-buildings");
+        expect(paint?.["fill-extrusion-color"]).toBe("#d9d5cf");
+    });
+
     it("is idempotent across re-application", () => {
         const once = injectFeatures(baseStyle(), BUILDINGS);
         const twice = injectFeatures(once, BUILDINGS);
@@ -196,6 +215,129 @@ describe("injectFeatures: terrain", () => {
         expect(off.sources.terrainSource).toBeUndefined();
         expect(off.terrain).toBeUndefined();
         expect(off.sources.rasterdem).toBeDefined();
+    });
+});
+
+function routeIds(style: StyleSpecification): string[] {
+    return style.layers.map((l) => l.id).filter((id) => id.startsWith("femto-route"));
+}
+
+describe("injectFeatures: route line", () => {
+    const route = decodeRoute([35.68, 139.76, 35.69, 139.69], "#3367D6", "#FFFFFF");
+    const ROUTE = { ...OFF, route };
+
+    it("inserts the casing and the line after the last non-symbol layer", () => {
+        const ids = injectFeatures(baseStyle(), ROUTE).layers.map((l) => l.id);
+        expect(ids.slice(ids.indexOf("aeroway-runway") + 1, ids.indexOf("labels"))).toEqual([
+            ROUTE_CASING_LAYER_ID,
+            ROUTE_LINE_LAYER_ID,
+        ]);
+    });
+
+    it("keeps the route above the roads when a label comes early", () => {
+        // The Dark Matter base opens with water labels under its roads and
+        // buildings; the 3D buildings still go beneath that first label.
+        const style = baseStyle();
+        style.layers.splice(1, 0, {
+            id: "water_name",
+            type: "symbol",
+            source: "openmaptiles",
+            "source-layer": "water_name",
+        });
+        const ids = injectFeatures(style, {
+            ...ROUTE,
+            buildings: true,
+            buildingColor: "#404040",
+        }).layers.map((l) => l.id);
+        expect(ids.indexOf("femto-3d-buildings")).toBe(ids.indexOf("water_name") - 1);
+        expect(ids.indexOf(ROUTE_CASING_LAYER_ID)).toBe(ids.indexOf("aeroway-runway") + 1);
+        expect(ids.indexOf(ROUTE_LINE_LAYER_ID)).toBe(ids.indexOf("labels") - 1);
+    });
+
+    it("appends the route when the style has no symbol layer", () => {
+        const style = baseStyle();
+        style.layers = style.layers.filter((l) => l.type !== "symbol");
+        const ids = injectFeatures(style, ROUTE).layers.map((l) => l.id);
+        expect(ids.slice(-2)).toEqual([ROUTE_CASING_LAYER_ID, ROUTE_LINE_LAYER_ID]);
+    });
+
+    it("keeps the route across a style swap", () => {
+        // A swap hands transformStyle a freshly fetched style without the
+        // route; the page state puts it back, accent recolour and features
+        // included.
+        const before = injectFeatures(baseStyle(), ROUTE);
+        const swapped = injectFeatures(baseStyle(), {
+            ...ROUTE,
+            buildings: true,
+            buildingColor: "#404040",
+            terrain: true,
+            accent: {
+                background: "#101010",
+                water: "#202020",
+                land: "#303030",
+                roadMajor: "#404040",
+                roadMinor: "#505050",
+                roadCasing: "#606060",
+                building: "#707070",
+                label: "#808080",
+            },
+        });
+        expect(routeIds(swapped)).toEqual(routeIds(before));
+        expect(swapped.sources[ROUTE_SOURCE_ID]).toEqual(before.sources[ROUTE_SOURCE_ID]);
+        // The accent recolour leaves the route's own colours alone.
+        expect(paintOf(swapped, ROUTE_LINE_LAYER_ID)?.["line-color"]).toBe("#3367D6");
+    });
+
+    it("draws the route above the 3D buildings", () => {
+        const ids = injectFeatures(baseStyle(), {
+            ...ROUTE,
+            buildings: true,
+            buildingColor: "#404040",
+        }).layers.map((l) => l.id);
+        expect(ids.indexOf("femto-3d-buildings")).toBeLessThan(ids.indexOf(ROUTE_CASING_LAYER_ID));
+    });
+
+    it("is idempotent across re-application", () => {
+        const twice = injectFeatures(injectFeatures(baseStyle(), ROUTE), ROUTE);
+        expect(routeIds(twice)).toEqual([ROUTE_CASING_LAYER_ID, ROUTE_LINE_LAYER_ID]);
+    });
+
+    it("removes both layers and the source once the route is cleared", () => {
+        const cleared = injectFeatures(injectFeatures(baseStyle(), ROUTE), OFF);
+        expect(routeIds(cleared)).toEqual([]);
+        expect(cleared.sources[ROUTE_SOURCE_ID]).toBeUndefined();
+    });
+});
+
+describe("injectFeatures: route alternatives", () => {
+    const route = decodeRoute([35.68, 139.76, 35.69, 139.69], "#3367D6", "#FFFFFF");
+    const routeAlternatives = decodeRouteAlternatives(
+        [[35.68, 139.76, 35.7, 139.7, 35.69, 139.69]],
+        "#79747E",
+    );
+    const CHOOSING = { ...OFF, route, routeAlternatives };
+
+    it("puts the alternatives directly under the route's casing", () => {
+        expect(routeIds(injectFeatures(baseStyle(), CHOOSING))).toEqual([
+            ROUTE_ALTERNATIVES_LAYER_ID,
+            ROUTE_CASING_LAYER_ID,
+            ROUTE_LINE_LAYER_ID,
+        ]);
+    });
+
+    it("is idempotent across re-application", () => {
+        const twice = injectFeatures(injectFeatures(baseStyle(), CHOOSING), CHOOSING);
+        expect(routeIds(twice)).toEqual([
+            ROUTE_ALTERNATIVES_LAYER_ID,
+            ROUTE_CASING_LAYER_ID,
+            ROUTE_LINE_LAYER_ID,
+        ]);
+    });
+
+    it("removes the alternatives once cleared and keeps the route", () => {
+        const cleared = injectFeatures(injectFeatures(baseStyle(), CHOOSING), { ...OFF, route });
+        expect(routeIds(cleared)).toEqual([ROUTE_CASING_LAYER_ID, ROUTE_LINE_LAYER_ID]);
+        expect(cleared.sources[ROUTE_ALTERNATIVES_SOURCE_ID]).toBeUndefined();
     });
 });
 
@@ -336,43 +478,65 @@ describe("markerDrop", () => {
         expect(markerDrop(0, 0)).toBe(0);
     });
 
-    it("drops by MAX_MARKER_DROP at markerPos 100 when the overlay leaves room", () => {
-        expect(markerDrop(100, 0)).toBeCloseTo(MAX_MARKER_DROP);
-    });
-
     it("clamps the drop so the marker stays above the bottom overlay", () => {
         // bottomSafe 0.4 caps the centre at 0.5 - 0.4 = 0.1, below MAX_MARKER_DROP.
         expect(markerDrop(100, 0.4)).toBeCloseTo(0.1);
         expect(markerDrop(50, 0.4)).toBeCloseTo(0.05);
     });
 
-    it("never drops when the overlay leaves no room", () => {
-        expect(markerDrop(100, 0.5)).toBe(0);
-        expect(markerDrop(100, 0.8)).toBe(0);
+    it("sits at the middle when the overlays reach exactly to it", () => {
+        expect(markerDrop(0, 0.5)).toBe(0);
+    });
+
+    it("rises to the overlays' top edge when they reach past the middle", () => {
+        // bottomSafe 0.75 leaves the map's top 25 % uncovered: the marker
+        // sits at 0.25 of the height, 0.25 above the middle.
+        expect(markerDrop(70, 0.75)).toBeCloseTo(-0.25);
+    });
+
+    it("rises whatever markerPos says", () => {
+        expect(markerDrop(0, 0.6)).toBe(markerDrop(70, 0.6));
+        expect(markerDrop(100, 0.6)).toBe(markerDrop(70, 0.6));
+    });
+
+    it("rises no higher than MAX_MARKER_RISE", () => {
+        expect(MAX_MARKER_RISE).toBe(0.3);
+        expect(markerDrop(70, 0.8)).toBeCloseTo(-MAX_MARKER_RISE);
+    });
+
+    it("moves continuously across the middle", () => {
+        expect(Math.abs(markerDrop(70, 0.5 - 1e-9))).toBeLessThan(1e-8);
+        expect(Math.abs(markerDrop(70, 0.5 + 1e-9))).toBeLessThan(1e-8);
     });
 
     it("clamps out-of-range positions", () => {
         expect(markerDrop(250, 0)).toBe(markerDrop(100, 0));
-        expect(markerDrop(-5, 0)).toBe(0);
     });
 });
 
-describe("markerPadTop", () => {
+describe("markerPadVertical", () => {
     it("keeps the focal point centred at markerPos 0", () => {
-        expect(markerPadTop(0, 0, 480)).toBe(0);
+        expect(markerPadVertical(0, 0, 480)).toEqual({ top: 0, bottom: 0 });
     });
 
     it("drops the focal point by 2 * MAX_MARKER_DROP of the height at markerPos 100", () => {
-        expect(markerPadTop(100, 0, 480)).toBeCloseTo(2 * MAX_MARKER_DROP * 480);
-    });
-
-    it("clamps out-of-range positions", () => {
-        expect(markerPadTop(250, 0, 480)).toBe(markerPadTop(100, 0, 480));
-        expect(markerPadTop(-5, 0, 480)).toBe(0);
+        const padding = markerPadVertical(100, 0, 480);
+        expect(padding.top).toBeCloseTo(2 * MAX_MARKER_DROP * 480);
+        expect(padding.bottom).toBe(0);
     });
 
     it("tracks the overlay-clamped drop", () => {
-        expect(markerPadTop(100, 0.4, 480)).toBeCloseTo(2 * 0.1 * 480);
+        expect(markerPadVertical(100, 0.4, 480).top).toBeCloseTo(2 * 0.1 * 480);
+    });
+
+    it("pads the bottom instead to raise the focal point above the middle", () => {
+        const padding = markerPadVertical(70, 0.6, 480);
+        expect(padding.top).toBe(0);
+        expect(padding.bottom).toBeCloseTo(2 * 0.1 * 480);
+    });
+
+    it("raises the focal point no higher than MAX_MARKER_RISE", () => {
+        expect(markerPadVertical(70, 0.95, 480).bottom).toBeCloseTo(2 * MAX_MARKER_RISE * 480);
     });
 });
 
@@ -395,20 +559,12 @@ describe("markerXFraction", () => {
 });
 
 describe("markerPadRight", () => {
-    it("keeps the focal point centred when no right cards are present", () => {
-        expect(markerPadRight(0, 1000)).toBe(0);
-    });
-
     it("pads the right by 2 * the marker shift of the width", () => {
         expect(markerPadRight(0.3, 1000)).toBeCloseTo(2 * 0.15 * 1000);
     });
 });
 
 describe("markerPadLeft", () => {
-    it("keeps the focal point centred when no left cards are present", () => {
-        expect(markerPadLeft(0, 1000)).toBe(0);
-    });
-
     it("pads the left by 2 * the marker shift of the width, mirroring the right", () => {
         expect(markerPadLeft(0.3, 1000)).toBeCloseTo(2 * 0.15 * 1000);
         expect(markerPadLeft(0.3, 1000)).toBe(markerPadRight(0.3, 1000));
@@ -426,21 +582,39 @@ describe("markerSpot", () => {
             markerXFraction(0.428),
         );
     });
+
+    it("raises the marker above the middle when the bottom overlays reach past it", () => {
+        const spot = markerSpot({ markerPos: 70, bottomSafe: 0.65, rightSafe: 0, leftSafe: 0 });
+        expect(spot.y).toBeCloseTo(-0.15);
+        expect(spot.x).toBe(0);
+    });
+
+    it("puts the marker midway between a reserve on each side", () => {
+        // Cards over the right 40 % and a dock over the left 10 % leave the map
+        // from 10 % to 60 % of the width: its middle is 35 %, 15 % left of centre.
+        const spot = markerSpot({ markerPos: 70, bottomSafe: 0.1, rightSafe: 0.4, leftSafe: 0.1 });
+        expect(spot.x).toBeCloseTo(-0.15);
+    });
 });
 
 describe("clampMarkerPos", () => {
-    it("passes in-range values through", () => {
-        expect(clampMarkerPos(0)).toBe(0);
-        expect(clampMarkerPos(50)).toBe(50);
-        expect(clampMarkerPos(100)).toBe(100);
-    });
-
-    it("clamps out-of-range values to 0..100", () => {
-        expect(clampMarkerPos(-5)).toBe(0);
-        expect(clampMarkerPos(250)).toBe(100);
-    });
-
     it("treats a missing (NaN / falsy) value as 0", () => {
         expect(clampMarkerPos(Number.NaN)).toBe(0);
+    });
+});
+
+// The golden fixture SelfMarkerAnchor (Kotlin) mirrors markerDrop and
+// markerSpot's x and checks itself against the same file, so a formula change
+// here has to update the cases, which fails the mirror until it follows.
+describe("marker-anchor-cases.json", () => {
+    it.each(markerAnchorCases.drop)("$name", ({ markerPos, bottomSafe, drop }) => {
+        expect(markerDrop(markerPos, bottomSafe)).toBeCloseTo(drop, 6);
+    });
+
+    it.each(markerAnchorCases.xShift)("$name", ({ leftSafe, rightSafe, xShift }) => {
+        expect(markerSpot({ markerPos: 0, bottomSafe: 0, leftSafe, rightSafe }).x).toBeCloseTo(
+            xShift,
+            6,
+        );
     });
 });

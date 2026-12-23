@@ -1,9 +1,27 @@
 // Pure style-transformation logic, kept free of MapLibre runtime and DOM state
-// so it is unit-testable (see style.test.ts); main.ts owns the page wiring.
-import type { LayerSpecification, StyleSpecification } from "maplibre-gl";
+// so it is unit-testable (see style.test.ts); the backends and follow-camera.ts
+// own the page wiring.
+import type {
+    FillExtrusionLayerSpecification,
+    LayerSpecification,
+    StyleSpecification,
+} from "maplibre-gl";
 // Recolour rule data — layer group names and the marker-drop cap live here so
 // accent blending and the chevron geometry share one authoritative source.
 import recolorData from "./map-recolor-data.json";
+import {
+    ROUTE_ALTERNATIVES_LAYER_ID,
+    ROUTE_ALTERNATIVES_SOURCE_ID,
+    ROUTE_LAYER_IDS,
+    ROUTE_SOURCE_ID,
+    type RouteAlternatives,
+    type RouteLine,
+    routeAlternativesLayer,
+    routeAlternativesSource,
+    routeInsertIndex,
+    routeLayers,
+    routeSource,
+} from "./route";
 
 export interface AccentColors {
     background: string;
@@ -21,8 +39,9 @@ export interface AccentColors {
 
 // The feature merge is parameterised on the page state instead of reading it,
 // so a test can exercise every combination without touching globals.
-// [buildingColor] is the theme-tracked 3D extrusion colour, applied for EVERY
-// scheme (not just ACCENT) so the buildings stay subdued on any base style.
+// [buildingColor] is the theme-tracked 3D extrusion colour, applied for every
+// scheme whose style does not name its own (see [STYLE_BUILDING_COLOR_KEY]), so
+// the buildings stay subdued on any base style.
 export interface MapFeatures {
     buildings: boolean;
     terrain: boolean;
@@ -32,7 +51,25 @@ export interface MapFeatures {
     // build-time endpoint, and the default below stands in for tests and a
     // page loaded outside the launcher.
     terrainUrl?: string;
+    // The host's route line (route.ts), or none.
+    route?: RouteLine | null;
+    // The other routes on the host's choice card (route.ts), or none.
+    routeAlternatives?: RouteAlternatives | null;
 }
+
+// A style's own 3D building colour, in its metadata: the Standard scheme's fixed
+// palette names one, so its buildings match its ground instead of the theme.
+export const STYLE_BUILDING_COLOR_KEY = "femto:building-color";
+
+function styleBuildingColorOrNull(style: StyleSpecification): string | null {
+    const metadata: unknown = style.metadata;
+    if (typeof metadata !== "object" || metadata === null) return null;
+    const value: unknown = Reflect.get(metadata, STYLE_BUILDING_COLOR_KEY);
+    return typeof value === "string" && value !== "" ? value : null;
+}
+
+// The id of the 3D buildings layer injectFeatures adds while buildings are on.
+const BUILDINGS_LAYER_ID = "femto-3d-buildings";
 
 // Subdued, see-through buildings: the extrusion must never outshout the roads
 // (the car-nav priority), so it renders semi-transparent in its theme colour.
@@ -48,6 +85,17 @@ export const DEFAULT_TERRAIN_TILEJSON_URL = "https://tiles.mapterhorn.com/tilejs
 // Its tiles come from the DEM host, not the tile host, so the no-tile
 // watchdog (load-outcome.ts) must not count them.
 export const TERRAIN_SOURCE_ID = "terrainSource";
+
+// The sources the page injects whose tiles say nothing about the tile host:
+// the terrain DEM comes from its own host, and the route lines' tiles are cut
+// on the device from the host's GeoJSON. The no-tile watchdog
+// (load-outcome.ts) ignores them, or a page without map data would report
+// its success signal from any of them.
+export const NON_TILE_HOST_SOURCE_IDS: readonly string[] = [
+    TERRAIN_SOURCE_ID,
+    ROUTE_SOURCE_ID,
+    ROUTE_ALTERNATIVES_SOURCE_ID,
+];
 
 // The origin the bundled styles and the hosted style URLs are written against.
 // The launcher may serve the same layout from another host (a self-hosted
@@ -73,59 +121,77 @@ const ACCENT_LAND = recolorData.accentLandLayers;
 // at markerPos = 100. From the shared map-recolor-data.json.
 export const MAX_MARKER_DROP = recolorData.maxMarkerDrop;
 
+// The highest the self-marker rises above centre, as a fraction of map height,
+// where the bottom overlays reach past the middle: it keeps the marker out of
+// the top fifth of the map, where the clock and the compass sit. From the
+// shared map-recolor-data.json.
+export const MAX_MARKER_RISE = recolorData.maxMarkerRise;
+
+// The farthest the self-marker shifts sideways from centre, as a fraction of
+// map width. From the shared map-recolor-data.json.
+export const MAX_MARKER_X_SHIFT = recolorData.maxMarkerXShift;
+
 // Clamp a host-pushed markerPos into the valid 0..100 range (treating a missing
-// value as 0). The single SSOT for the clamp shared by markerPadTop and the
-// DOM-chevron `top` placement in main.ts.
+// value as 0). The single SSOT for the clamp markerDrop applies.
 export function clampMarkerPos(markerPos: number): number {
     return Math.max(0, Math.min(100, markerPos || 0));
 }
 
-// Marker drop below centre as a fraction of map height. Capped at MAX_MARKER_DROP
-// and additionally clamped so the chevron stays above the bottom speed overlay:
-// the lowest the centre may sit is 0.5 - bottomSafe, where bottomSafe is the
-// overlay's measured footprint (plus marker clearance) the host pushes. A short
-// map pane or a tall overlay shrinks the usable range instead of burying the
-// marker.
+// Marker offset from centre as a fraction of map height, positive below it.
+// bottomSafe is the bottom overlays' measured footprint (plus the marker
+// clearance) the host pushes, so 0.5 - bottomSafe is the room they leave below
+// the middle. Inside that room the marker drops per markerPos, capped at
+// MAX_MARKER_DROP: a short map pane or a tall overlay shrinks the range instead
+// of burying the marker. Where the overlays reach past the middle there is no
+// room below it, so the marker rises to their top edge, just above the speed
+// readout, whatever markerPos says, and no higher than MAX_MARKER_RISE. Both
+// branches give 0 at the middle, so a layout that crosses it moves the marker
+// without a jump.
 export function markerDrop(markerPos: number, bottomSafe: number): number {
-    const maxDrop = Math.max(0, Math.min(MAX_MARKER_DROP, 0.5 - (bottomSafe || 0)));
-    return (clampMarkerPos(markerPos) / 100) * maxDrop;
+    const room = 0.5 - (bottomSafe || 0);
+    if (room < 0) return Math.max(room, -MAX_MARKER_RISE);
+    return (clampMarkerPos(markerPos) / 100) * Math.min(MAX_MARKER_DROP, room);
 }
 
-// Top camera padding (px) that places the centred location at the height the
-// marker sits at. padTop shifts the focal point down so the location (and its
-// marker) sits lower in the frame; the 2x compensates the half-of-padding
-// geometry so the location lands exactly under the chevron.
-export function markerPadTop(
+// Vertical camera padding (px) that places the centred location at the height
+// the marker sits at: top padding shifts the focal point down for a marker
+// below the middle, bottom padding shifts it up for one raised above it. The
+// 2x compensates the half-of-padding geometry so the location lands exactly
+// under the chevron.
+export function markerPadVertical(
     markerPos: number,
     bottomSafe: number,
     containerHeight: number,
-): number {
-    return 2 * markerDrop(markerPos, bottomSafe) * containerHeight;
+): { top: number; bottom: number } {
+    const shift = 2 * markerDrop(markerPos, bottomSafe) * containerHeight;
+    return { top: Math.max(0, shift), bottom: Math.max(0, -shift) };
 }
 
 // Magnitude of the marker's horizontal shift from centre as a fraction of map
-// width, to clear the floating cards on one side. Half the safe zone lands the
-// marker mid-way across the exposed strip; capped at 0.35 so a wide card set never
-// pushes it past the opposite quarter. Independent of markerPos; the caller applies
-// the direction (LEFT for a right-card reserve, RIGHT for a left-card reserve).
-// Reused for both [markerPadRight] and [markerPadLeft].
+// width, to clear what covers the map from one side edge (the floating cards, a
+// side dock). Half the safe zone lands the marker mid-way across the exposed
+// strip; capped at maxMarkerXShift so a wide reserve never pushes it past the
+// opposite quarter. Independent of markerPos; the caller applies the direction (LEFT for
+// a right reserve, RIGHT for a left one), and with a reserve on each side the two
+// shifts add up to the middle of what is left between them. Reused for both
+// [markerPadRight] and [markerPadLeft].
 export function markerXFraction(safe: number): number {
-    // Clamp both ends, mirroring the Kotlin coerceIn(0f, 0.35f): a negative safe
-    // fraction (a layout/rounding glitch upstream) must not shift the marker past
-    // centre the wrong way, only toward the exposed side of the map.
-    return Math.max(0, Math.min(0.35, (safe || 0) / 2));
+    // Clamp both ends, mirroring the Kotlin coerceIn(0f, maxMarkerXShift): a
+    // negative safe fraction (a layout/rounding glitch upstream) must not shift
+    // the marker past centre the wrong way, only toward the exposed side of the map.
+    return Math.max(0, Math.min(MAX_MARKER_X_SHIFT, (safe || 0) / 2));
 }
 
 // Right camera padding (px) that shifts the focal point left so the location sits
-// left of centre, clear of the right cards; the 2x compensates the half-of-padding
-// geometry.
+// left of centre, clear of the right reserve; the 2x compensates the
+// half-of-padding geometry.
 export function markerPadRight(rightSafe: number, containerWidth: number): number {
     return 2 * markerXFraction(rightSafe) * containerWidth;
 }
 
 // Left camera padding (px) that shifts the focal point right so the location sits
-// right of centre, clear of the left cards; the horizontal mirror of
-// [markerPadRight] for a left-side (driver's-left) card reserve.
+// right of centre, clear of the left reserve; the horizontal mirror of
+// [markerPadRight]. Both paddings apply together when each side has a reserve.
 export function markerPadLeft(leftSafe: number, containerWidth: number): number {
     return 2 * markerXFraction(leftSafe) * containerWidth;
 }
@@ -147,11 +213,11 @@ export interface MarkerSpot {
     y: number;
 }
 
-// The OSM placement: mid-way across the strip beside the cards
-// (markerXFraction, away from whichever side reserves them) and dropped per
-// markerPos (markerDrop). MapLibre's camera padding moves the perspective's
-// vanishing point along with it, so the road ahead runs straight up through
-// the chevron wherever it sits.
+// The OSM placement: mid-way across the strip the side reserves leave
+// (markerXFraction, away from each reserved side), and dropped per markerPos
+// or raised above tall bottom overlays (markerDrop). MapLibre's camera padding
+// moves the perspective's vanishing point along with it, so the road ahead
+// runs straight up through the chevron wherever it sits.
 export function markerSpot(layout: MarkerLayout): MarkerSpot {
     return {
         x: markerXFraction(layout.leftSafe) - markerXFraction(layout.rightSafe),
@@ -194,6 +260,11 @@ function setPaint(layer: LayerSpecification, key: string, value: unknown): void 
     mutable.paint[key] = value;
 }
 
+// The read side of setPaint: the layer's paint map, or undefined when it has none.
+function paintOf(layer: LayerSpecification): Record<string, unknown> | undefined {
+    return (layer as { paint?: Record<string, unknown> }).paint;
+}
+
 // MapLibre transformStyle body: merge the active feature layers/sources into a
 // freshly-loaded base style. OFF features are simply not injected, so toggling
 // off and re-setting the style removes them cleanly.
@@ -206,7 +277,14 @@ export function injectFeatures(
     // Idempotent: strip any of OUR previously-injected layers/sources first, so a
     // re-applied style (toggle change, or a setStyle that races the initial load
     // and reuses the current style) never produces a duplicate-id error.
-    nextStyle.layers = nextStyle.layers.filter((l) => l.id !== "femto-3d-buildings");
+    const injectedLayerIds: readonly string[] = [
+        BUILDINGS_LAYER_ID,
+        ROUTE_ALTERNATIVES_LAYER_ID,
+        ...ROUTE_LAYER_IDS,
+    ];
+    nextStyle.layers = nextStyle.layers.filter((l) => !injectedLayerIds.includes(l.id));
+    delete nextStyle.sources[ROUTE_SOURCE_ID];
+    delete nextStyle.sources[ROUTE_ALTERNATIVES_SOURCE_ID];
     // Only strip terrain if WE injected it (terrainSource present), so a base
     // style that ever ships its own terrain is left intact.
     if (nextStyle.sources[TERRAIN_SOURCE_ID]) {
@@ -241,26 +319,27 @@ export function injectFeatures(
                 // widths are the base's tuning, kept as-is.
                 setPaint(l, "text-color", accent.label);
                 setPaint(l, "text-halo-color", accent.background);
-                const paint = (l as { paint?: Record<string, unknown> }).paint;
-                if (paint?.["text-halo-width"] === undefined) setPaint(l, "text-halo-width", 1);
+                if (paintOf(l)?.["text-halo-width"] === undefined)
+                    setPaint(l, "text-halo-width", 1);
             }
         }
     }
     const src = vectorSourceId(nextStyle);
     // An empty colour would fail MapLibre's style validation, so buildings wait
     // for the first features push (which always carries the theme colour).
+    const buildingColor = styleBuildingColorOrNull(nextStyle) ?? features.buildingColor;
     if (features.buildings && features.buildingColor && src) {
         // Insert beneath the first label (symbol) layer so labels stay on top.
         const firstSymbol = nextStyle.layers.find((l) => l.type === "symbol");
-        const buildings = {
-            id: "femto-3d-buildings",
+        const buildings: FillExtrusionLayerSpecification = {
+            id: BUILDINGS_LAYER_ID,
             source: src,
             "source-layer": "building",
             type: "fill-extrusion",
             minzoom: 14,
             filter: ["!=", ["get", "hide_3d"], true],
             paint: {
-                "fill-extrusion-color": features.buildingColor,
+                "fill-extrusion-color": buildingColor,
                 "fill-extrusion-height": [
                     "interpolate",
                     ["linear"],
@@ -281,10 +360,28 @@ export function injectFeatures(
                 ],
                 "fill-extrusion-opacity": BUILDING_EXTRUSION_OPACITY,
             },
-        } as LayerSpecification;
+        };
         if (firstSymbol)
             nextStyle.layers.splice(nextStyle.layers.indexOf(firstSymbol), 0, buildings);
         else nextStyle.layers.push(buildings);
+    }
+    // After the buildings, so the line stays visible where it passes behind an
+    // extrusion; routeInsertIndex says why it does not share their position.
+    // The alternatives go first: being no symbol layer, they move the route's
+    // insert position past themselves, so the route is drawn over them.
+    const alternatives = features.routeAlternatives;
+    if (alternatives) {
+        nextStyle.sources[ROUTE_ALTERNATIVES_SOURCE_ID] = routeAlternativesSource(alternatives);
+        nextStyle.layers.splice(
+            routeInsertIndex(nextStyle.layers),
+            0,
+            routeAlternativesLayer(alternatives),
+        );
+    }
+    const route = features.route;
+    if (route) {
+        nextStyle.sources[ROUTE_SOURCE_ID] = routeSource(route);
+        nextStyle.layers.splice(routeInsertIndex(nextStyle.layers), 0, ...routeLayers(route));
     }
     if (features.terrain) {
         nextStyle.sources[TERRAIN_SOURCE_ID] = {

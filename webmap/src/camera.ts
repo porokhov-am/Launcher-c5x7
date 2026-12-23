@@ -1,5 +1,6 @@
 // Pure camera-follow math, kept free of MapLibre runtime and DOM state so it is
-// unit-testable (see camera.test.ts); main.ts owns the page wiring.
+// unit-testable (see camera.test.ts); the backends and follow-camera.ts own the
+// page wiring.
 import type { MarkerSpot } from "./style";
 
 // How long after the last camera push the position counts as lost (a tunnel):
@@ -128,7 +129,7 @@ export function isRealPosition(lat: number, lon: number): boolean {
 export const BEARING_SNAP_DELTA_DEG = 45;
 
 // EMA weight for bearing smoothing; higher follows the raw azimuth faster.
-export const BEARING_SMOOTHING_ALPHA = 0.5;
+const BEARING_SMOOTHING_ALPHA = 0.5;
 
 // The signed shortest rotation from [from] to [to], in [-180, 180).
 export function shortestBearingDelta(from: number, to: number): number {
@@ -161,15 +162,6 @@ export function normalizeBearing(bearing: number): number {
 // car-nav-standard automatic recovery.
 export const AUTO_REFOLLOW_MS = 15_000;
 
-// The bearing the follow camera applies: north-up pins the map to north and
-// leaves orientation to the chevron; heading-up rotates the map itself, to
-// the smoothed heading of every fix. Nothing holds the map back from a small
-// turn: a map left short of the heading shows the road and the arrow off
-// vertical by the difference.
-export function appliedBearing(northUp: boolean, heading: number): number {
-    return northUp ? 0 : heading;
-}
-
 // The follow camera's orientation for one fix: the bearing the map rotates
 // to, and the chevron's turn on screen.
 export interface FollowOrientation {
@@ -177,19 +169,21 @@ export interface FollowOrientation {
     chevronTurn: number;
 }
 
-// The orientation of a map that can rotate ([mapRotates]: MapLibre, a Google
-// vector map) follows appliedBearing, the chevron pointing straight up in
-// heading-up and turned to the heading in north-up; a map that cannot (a
-// Google raster map) stays north-up and the chevron always carries the
-// heading. Both backends orient through here, so the maps and their chevrons
-// turn alike.
+// A map that can rotate ([mapRotates]: MapLibre, a Google vector map) turns to
+// the smoothed heading of every fix in heading-up, the chevron pointing
+// straight up, and pins to north in north-up, the chevron turned to the
+// heading. Nothing holds the map back from a small turn: a map left short of
+// the heading shows the road and the arrow off vertical by the difference. A
+// map that cannot rotate (a Google raster map) stays north-up and the chevron
+// always carries the heading. Both backends orient through here, so the maps
+// and their chevrons turn alike.
 export function followOrientation(
     northUp: boolean,
     heading: number,
     mapRotates: boolean,
 ): FollowOrientation {
     if (!mapRotates) return { mapBearing: 0, chevronTurn: heading };
-    return { mapBearing: appliedBearing(northUp, heading), chevronTurn: northUp ? heading : 0 };
+    return { mapBearing: northUp ? 0 : heading, chevronTurn: northUp ? heading : 0 };
 }
 
 // --- Layout-reflow lockstep --------------------------------------------------
@@ -211,8 +205,7 @@ export function followOrientation(
 const REFLOW_CENTER_EPSILON_DEG = 1e-7;
 
 // The camera-relevant fields of one host push. lon/lat name the coordinate
-// pair generically — the Google Maps page's lat/lng fix maps onto the same
-// shape at its call site.
+// pair generically; both pages keep their fixes in this shape (FollowFix).
 export interface ReflowFix {
     lon: number;
     lat: number;
@@ -220,6 +213,20 @@ export interface ReflowFix {
     bottomSafe: number;
     rightSafe: number;
     leftSafe: number;
+}
+
+// The zoom a push without a finite zoom follows at. Mirrors DEFAULT_MAP_ZOOM
+// in DisplaySettings.kt; the host always sends a whole zoom, so this only
+// stands in for a broken one.
+export const DEFAULT_FOLLOW_ZOOM = 16;
+
+// One host push as both follow machines keep it (fix-intake.ts): the
+// position, the smoothed heading, and the camera and layout values with a
+// missing one at its default.
+export interface FollowFix extends ReflowFix {
+    heading: number;
+    zoom: number;
+    tilt: number;
 }
 
 // True when [next] holds the same center as [previous] but a different
@@ -291,6 +298,32 @@ export function followMotion(push: FollowPush): CameraMotion | null {
     return { durationMs: easeDurationMs(push.sinceLastFixMs), easing: linearEase };
 }
 
+// Whether a follow push for the camera [target] starts a move, the one rule
+// both backends' follow machines keep a move in flight by. Not while a follow
+// move toward that very camera is in flight ([aimed], [inFlight]): the host
+// pushes every fix, a vehicle at rest on a route included, and a new move
+// would re-aim the one in flight from wherever it got to, on the push's own
+// duration and curve. A push that changes any value of the camera, however
+// little, is a real move and always starts one.
+export function followPushMoves<T extends object>(
+    aimed: T | null,
+    inFlight: boolean,
+    target: T,
+): boolean {
+    return !inFlight || aimed === null || !sameCameraValues(aimed, target);
+}
+
+// Two cameras value for value: numbers by ===, arrays and objects key by key.
+function sameCameraValues(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+    const keys = Object.keys(a);
+    return (
+        keys.length === Object.keys(b).length &&
+        keys.every((key) => sameCameraValues(Reflect.get(a, key), Reflect.get(b, key)))
+    );
+}
+
 // The reflow motion for a camera move that must land with a chevron glide
 // still in flight: the time that glide has left ([reflowRemainingMs], from
 // MarkerTransition.remainingMs) on the reflow's own linear curve, or the
@@ -352,4 +385,190 @@ export function spotMotion(
     const moved = shown !== null && (shown.x !== next.x || shown.y !== next.y);
     if (!moved) return { snapAt: null, motion: push };
     return { snapAt: push === null ? shown : null, motion: REFLOW_MOTION };
+}
+
+// --- Route overview ----------------------------------------------------------
+// While the host offers a choice of routes, the OSM page shows them from above
+// (setRouteOverview; the mode lives in follow-camera.ts): a north-up, flat
+// camera fitted into the part of the map no overlay covers.
+
+// What the overlays cover on each side of the map: fractions of its height
+// (top, bottom) or width (left, right) as setRouteOverview sends them, or CSS
+// px once multiplied out.
+export interface OverviewInsets {
+    top: number;
+    right: number;
+    bottom: number;
+    left: number;
+}
+
+// One setRouteOverview call: the insets as fractions, and the host's
+// zoom-button offset for the overview (0 at the start of a choice, +1 / −1
+// per press).
+export interface OverviewRequest {
+    insets: OverviewInsets;
+    zoomSteps: number;
+}
+
+// The largest zoom-button offset setRouteOverview accepts either way. Far
+// past the zoom range's 19 levels, so a host that keeps counting presses
+// beyond the limit is still answered (each press moves the camera by its
+// difference, clamped); an offset beyond it is a broken payload.
+export const MAX_OVERVIEW_ZOOM_STEPS = 100;
+
+function isInsetFraction(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function isZoomSteps(value: unknown): value is number {
+    return (
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        Math.abs(value) <= MAX_OVERVIEW_ZOOM_STEPS
+    );
+}
+
+// setRouteOverview's arguments, or null when an inset is not a finite number
+// in [0, 1] or the zoom steps are not an integer within
+// MAX_OVERVIEW_ZOOM_STEPS.
+export function decodeOverviewRequest(
+    top: unknown,
+    right: unknown,
+    bottom: unknown,
+    left: unknown,
+    zoomSteps: unknown,
+): OverviewRequest | null {
+    if (
+        !isInsetFraction(top) ||
+        !isInsetFraction(right) ||
+        !isInsetFraction(bottom) ||
+        !isInsetFraction(left) ||
+        !isZoomSteps(zoomSteps)
+    ) {
+        return null;
+    }
+    return { insets: { top, right, bottom, left }, zoomSteps };
+}
+
+// MapLibre's world is this wide, in CSS px, at zoom 0: its 512 px tile.
+const WORLD_SIZE_PX = 512;
+
+// Web Mercator's latitude limit, where y would run off to infinity; MapLibre
+// clamps a centre there too.
+const MAX_MERCATOR_LATITUDE_DEG = 85.051129;
+
+// The smallest free rectangle, after the margin, worth fitting the routes
+// into, on either axis. Below it the routes would shrink to a few widths of
+// their own casing (15 px at z17), too small to compare one with another, so
+// the camera stays as it is rather than showing a stamp-sized map.
+export const OVERVIEW_MIN_FREE_PX = 96;
+
+// Clearance kept between the routes and the free rectangle's edges, on every
+// side: room for the line's round caps (half the 15 px casing) and the edge
+// shadow of the glass overlays, so neither end of a route touches an overlay.
+export const OVERVIEW_MARGIN_PX = 32;
+
+// The overview's zoom limits. The floor is MapLibre's own minimum; the
+// ceiling is the top stop of the route line's width ramp (route.ts), so a
+// short route or a single point is not shown closer than the line is drawn
+// for.
+export const OVERVIEW_MIN_ZOOM = 0;
+export const OVERVIEW_MAX_ZOOM = 17;
+
+// The deepest zoom the follow camera shows: mirrors MAX_MAP_ZOOM in
+// DisplaySettings.kt, the bound of the host's zoom setting and buttons. The
+// overview's zoom steps may take it past OVERVIEW_MAX_ZOOM up to here.
+export const FOLLOW_MAX_ZOOM = 19;
+
+// The overview's zoom moved [steps] levels from [base] (a fit's zoom, or
+// the camera's), within the zoom the follow camera allows.
+export function overviewStepZoom(base: number, steps: number): number {
+    return Math.max(OVERVIEW_MIN_ZOOM, Math.min(FOLLOW_MAX_ZOOM, base + steps));
+}
+
+// Entering and leaving the overview, and refitting it. As long as the
+// re-follow that ends an overview entered from following, so going in and
+// coming out take the same time.
+export const ROUTE_OVERVIEW_MOTION: CameraMotion = { durationMs: 600, easing: defaultEase };
+
+export interface OverviewFitInput {
+    // The map's size in CSS px.
+    widthPx: number;
+    heightPx: number;
+    // What the overlays cover, in CSS px.
+    insetsPx: OverviewInsets;
+    marginPx: number;
+    minZoom: number;
+    maxZoom: number;
+    // GeoJSON [lon, lat] points.
+    points: readonly (readonly [number, number])[];
+}
+
+// The camera that shows the points at bearing 0 and pitch 0. The centre is
+// the middle of their box; the caller eases there with the insets as the
+// camera padding, which lands that centre in the middle of the free
+// rectangle.
+export interface OverviewFit {
+    center: [number, number];
+    zoom: number;
+}
+
+// Web Mercator, as fractions of the world: x from the antimeridian eastward,
+// y from the north edge southward.
+function mercatorX(lon: number): number {
+    return (lon + 180) / 360;
+}
+
+function mercatorY(lat: number): number {
+    const clamped = Math.max(-MAX_MERCATOR_LATITUDE_DEG, Math.min(MAX_MERCATOR_LATITUDE_DEG, lat));
+    const phi = (clamped * Math.PI) / 180;
+    return (1 - Math.log(Math.tan(Math.PI / 4 + phi / 2)) / Math.PI) / 2;
+}
+
+function latitudeOf(mercatorYValue: number): number {
+    return (Math.atan(Math.sinh(Math.PI * (1 - 2 * mercatorYValue))) * 180) / Math.PI;
+}
+
+// The zoom at which a span of [span] world fractions fills [freePx]; a
+// zero span (a single point, or points on one meridian or parallel) fits at
+// any zoom.
+function zoomToFill(freePx: number, span: number): number {
+    return span > 0 ? Math.log2(freePx / (WORLD_SIZE_PX * span)) : Infinity;
+}
+
+// Fit [input.points]' bounding box into the rectangle the insets and the
+// margin leave, or null when that rectangle is narrower or shorter than
+// OVERVIEW_MIN_FREE_PX, or there is no point. Not MapLibre's fitBounds /
+// cameraForBounds: their result depends on the padding the map already has
+// and on its pitch, both of which the overview replaces. A box crossing the
+// antimeridian is fitted the long way round; no route the host plans does.
+export function overviewFit(input: OverviewFitInput): OverviewFit | null {
+    const { insetsPx, marginPx } = input;
+    const freeWidth = input.widthPx - insetsPx.left - insetsPx.right - 2 * marginPx;
+    const freeHeight = input.heightPx - insetsPx.top - insetsPx.bottom - 2 * marginPx;
+    if (!(freeWidth >= OVERVIEW_MIN_FREE_PX) || !(freeHeight >= OVERVIEW_MIN_FREE_PX)) return null;
+    if (input.points.length === 0) return null;
+    // A reduce, not Math.min(...xs): a long route has more vertices than a
+    // call may take arguments.
+    const box = input.points.reduce(
+        (acc, [lon, lat]) => {
+            const x = mercatorX(lon);
+            const y = mercatorY(lat);
+            return {
+                minX: Math.min(acc.minX, x),
+                maxX: Math.max(acc.maxX, x),
+                minY: Math.min(acc.minY, y),
+                maxY: Math.max(acc.maxY, y),
+            };
+        },
+        { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity },
+    );
+    const zoom = Math.min(
+        zoomToFill(freeWidth, box.maxX - box.minX),
+        zoomToFill(freeHeight, box.maxY - box.minY),
+    );
+    return {
+        center: [((box.minX + box.maxX) / 2) * 360 - 180, latitudeOf((box.minY + box.maxY) / 2)],
+        zoom: Math.max(input.minZoom, Math.min(input.maxZoom, zoom)),
+    };
 }

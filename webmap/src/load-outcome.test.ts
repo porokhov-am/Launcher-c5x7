@@ -6,7 +6,9 @@ import {
     isNetworkStatus,
     ScriptLoadError,
 } from "./load-outcome";
-import { TERRAIN_SOURCE_ID } from "./style";
+import { ROUTE_SOURCE_ID } from "./route";
+import { NON_TILE_HOST_SOURCE_IDS, TERRAIN_SOURCE_ID } from "./style";
+import { fakeClock } from "./testing/fake-clock";
 
 const TILE_HOST = "https://tiles.openfreemap.org";
 // The bundled styles' vector source, served by the tile host.
@@ -19,23 +21,6 @@ const GRACE_MS = 10_000;
 const TILEJSON_FAILURE = `AJAXError: Failed to fetch (0): ${TILE_HOST}/planet`;
 const TILEJSON_FORBIDDEN = `AJAXError: Forbidden (403): ${TILE_HOST}/planet`;
 const STYLE_URL = "https://styles.example.test/basic/style.json";
-
-// A fake timer queue: advance() moves the clock and runs the timers due.
-function fakeTimers() {
-    const clock = { now: 0 };
-    const timers: Array<{ at: number; run: () => void }> = [];
-    const schedule = (run: () => void, delayMs: number): void => {
-        timers.push({ at: clock.now + delayMs, run });
-    };
-    const advance = (ms: number): void => {
-        clock.now += ms;
-        for (const timer of timers.splice(0)) {
-            if (timer.at <= clock.now) timer.run();
-            else timers.push(timer);
-        }
-    };
-    return { schedule, advance };
-}
 
 // The events a watchdog sent to the host, as "kind=detail".
 function fakeReporter() {
@@ -50,14 +35,14 @@ function fakeReporter() {
 }
 
 // A no-tile watchdog wired the way osm.ts wires it (one tile host, the
-// terrain DEM ignored), with a style that has loaded unless the test says
-// otherwise.
+// terrain DEM and the route line ignored), with a style that has loaded
+// unless the test says otherwise.
 function noTileHarness(options: { styleLoaded?: boolean } = {}) {
-    const { schedule, advance } = fakeTimers();
+    const { schedule, advance } = fakeClock();
     const { events, reporter } = fakeReporter();
     const watchdog = createNoTileWatchdog({
         tileHost: TILE_HOST,
-        ignoredSourceIds: [TERRAIN_SOURCE_ID],
+        ignoredSourceIds: NON_TILE_HOST_SOURCE_IDS,
         graceMs: GRACE_MS,
         styleLoaded: () => options.styleLoaded ?? true,
         reporter,
@@ -67,7 +52,7 @@ function noTileHarness(options: { styleLoaded?: boolean } = {}) {
 }
 
 function styleHarness() {
-    const { schedule, advance } = fakeTimers();
+    const { schedule, advance } = fakeClock();
     const { events, reporter } = fakeReporter();
     const watchdog = createStyleLoadWatchdog({ graceMs: GRACE_MS, reporter, schedule });
     return { watchdog, events, advance };
@@ -194,6 +179,16 @@ describe("createNoTileWatchdog", () => {
         const h = noTileHarness();
         h.watchdog.onError(TILEJSON_FAILURE, 0);
         h.watchdog.onTile(TERRAIN_SOURCE_ID);
+        h.advance(GRACE_MS);
+        expect(h.events).toEqual([`fatal=tile-host-unreachable: ${TILEJSON_FAILURE}`]);
+    });
+
+    it("does not count a route line tile as the tile host answering", () => {
+        // The route's tiles are cut on the device from the host's GeoJSON, so
+        // they arrive on a page whose tile host is dead.
+        const h = noTileHarness();
+        h.watchdog.onError(TILEJSON_FAILURE, 0);
+        h.watchdog.onTile(ROUTE_SOURCE_ID);
         h.advance(GRACE_MS);
         expect(h.events).toEqual([`fatal=tile-host-unreachable: ${TILEJSON_FAILURE}`]);
     });
