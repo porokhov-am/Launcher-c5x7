@@ -84,18 +84,27 @@ val localProperties =
             ?.inputStream()
             ?.use { load(it) }
     }
-val geocoderBaseUrl = localProperties.getProperty("GEOCODER_BASE_URL", "")
-val geocoderApiKey = localProperties.getProperty("GEOCODER_API_KEY", "")
-val weatherBaseUrl = localProperties.getProperty("WEATHER_BASE_URL", "https://api.met.no/")
-val fontsMetadataBaseUrl = localProperties.getProperty("FONTS_METADATA_BASE_URL", "https://fonts.google.com/")
-val mapTileHost = localProperties.getProperty("MAP_TILE_HOST", "https://tiles.openfreemap.org")
-val mapTerrainTileJsonUrl =
-    localProperties.getProperty("MAP_TERRAIN_TILEJSON_URL", "https://tiles.mapterhorn.com/tilejson.json")
-val updateFeedBaseUrl =
-    localProperties.getProperty(
-        "UPDATE_FEED_BASE_URL",
-        "https://github.com/seijikohara/femto-car-launcher/releases",
+// Endpoint name to default: each name is both the local.properties key and the
+// BuildConfig field name. The declaration order is the field order in BuildConfig.
+// A local.properties entry with the same name overrides the default (fork).
+val endpointDefaults =
+    mapOf(
+        "GEOCODER_BASE_URL" to "",
+        "GEOCODER_API_KEY" to "",
+        "WEATHER_BASE_URL" to "https://api.met.no/",
+        "FONTS_METADATA_BASE_URL" to "https://fonts.google.com/",
+        "MAP_TILE_HOST" to "https://tiles.openfreemap.org",
+        "MAP_TERRAIN_TILEJSON_URL" to "https://tiles.mapterhorn.com/tilejson.json",
+        "UPDATE_FEED_BASE_URL" to "https://github.com/seijikohara/femto-car-launcher/releases",
     )
+    .mapValues { (name, default) -> localProperties.getProperty(name, default) }
+val geocoderBaseUrl = endpointDefaults.getValue("GEOCODER_BASE_URL")
+val geocoderApiKey = endpointDefaults.getValue("GEOCODER_API_KEY")
+val weatherBaseUrl = endpointDefaults.getValue("WEATHER_BASE_URL")
+val fontsMetadataBaseUrl = endpointDefaults.getValue("FONTS_METADATA_BASE_URL")
+val mapTileHost = endpointDefaults.getValue("MAP_TILE_HOST")
+val mapTerrainTileJsonUrl = endpointDefaults.getValue("MAP_TERRAIN_TILEJSON_URL")
+val updateFeedBaseUrl = endpointDefaults.getValue("UPDATE_FEED_BASE_URL")
 // Release signing is driven entirely by environment variables so CI can sign
 // both channels' release APKs without committing a keystore, while a local
 // `assembleStableRelease` / `assembleNightlyRelease` stays unsigned (no signing
