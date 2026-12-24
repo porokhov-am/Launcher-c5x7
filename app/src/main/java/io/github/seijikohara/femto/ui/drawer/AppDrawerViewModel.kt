@@ -248,9 +248,8 @@ internal val AppDrawerViewModelFactory: ViewModelProvider.Factory =
             val appsRepository = AppsRepository(application)
             val recentApps = RecentAppsPreferences(application)
             val drawerPrefs = DrawerPreferences(application)
-            // Фаза B: посев дока один раз за установку. Запуск вне пути
-            // состояния панели — в отдельном скоупе, чтобы фабрика не ждала
-            // LauncherApps, а панель открылась без задержки.
+            // Фаза B: однократный посев пинов дока — вне UI-пути, панель
+            // открывается без задержки; сбои записи гасятся внутри editOrLog.
             CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
                 drawerPrefs.seedDefaultPinsOnce()
             }
