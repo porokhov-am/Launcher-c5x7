@@ -1,4 +1,4 @@
-package ru.psa.launcher.home.data.apps
+package io.github.seijikohara.femto.data.apps
 
 import android.content.Context
 import androidx.datastore.core.DataStore
@@ -7,16 +7,12 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import ru.psa.launcher.home.data.common.catchIoAsDefaults
-import ru.psa.launcher.home.data.common.editOrLog
-import ru.psa.launcher.home.data.common.joinStoredList
-import ru.psa.launcher.home.data.common.resetOnCorruption
-import ru.psa.launcher.home.data.common.splitStoredList
-import ru.psa.launcher.home.data.common.toEnumOr
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import io.github.seijikohara.femto.data.common.catchIoAsDefaults
+import io.github.seijikohara.femto.data.common.editOrLog
+import io.github.seijikohara.femto.data.common.joinStoredList
+import io.github.seijikohara.femto.data.common.resetOnCorruption
+import io.github.seijikohara.femto.data.common.splitStoredList
+import io.github.seijikohara.femto.data.common.toEnumOr
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -87,6 +83,21 @@ internal fun resolvePinnedOrder(
         ?: legacy?.sorted()
         ?: emptyList()
 
+// Фаза B: закрепляем при первом запуске — «наши» приложения, порядок списка
+// = порядок в доке. Отсутствующий на устройстве пакет пропускается. Алиса —
+// standalone-ассистент (ru.yandex.aliceassistant); если на устройстве стоит
+// только «Яндекс — с Алисой», замените её пакет на ru.yandex.searchplugin
+// до первого срабатывания посева.
+internal val DEFAULT_PIN_PACKAGES = listOf(
+    "ru.yandex.yandexmaps",
+    "ru.yandex.navigator",
+    "ru.yandex.aliceassistant",
+    "ru.yandex.music",
+    "com.vk.music",
+    "ru.kinopoisk",
+    "ru.yandex.weather",
+)
+
 // Internal (not private): DrawerPreferencesTest clears the raw store between
 // tests, because the store has no reset of its own.
 internal val Context.drawerDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -95,25 +106,6 @@ internal val Context.drawerDataStore: DataStore<Preferences> by preferencesDataS
 )
 
 private const val TAG = "DrawerPreferences"
-
-/**
- * Фаза B (24.12): ярлыки «наших» приложений, засеиваемые в док при первом
- * запуске. Порядок = порядок в доке. Неустановленный пакет молча
- * пропускается: getLaunchIntentForPackage вернёт null.
- * Алиса: standalone-пакет ru.yandex.aliceassistant; если на планшете стоит
- * только «Яндекс — с Алисой», замените строку на ru.yandex.searchplugin —
- * посев однократный, повторно не трогает закреплённое пользователем.
- */
-internal val DEFAULT_PIN_PACKAGES =
-    listOf(
-        "ru.yandex.yandexmaps",       // Яндекс Карты
-        "ru.yandex.navigator",        // Яндекс Навигатор
-        "ru.yandex.aliceassistant",   // Алиса
-        "ru.yandex.music",            // Яндекс Музыка
-        "com.vk.music",               // ВК Музыка
-        "ru.kinopoisk",               // КиноПоиск
-        "ru.yandex.weatherapp",       // Яндекс Погода
-    )
 
 internal class DrawerPreferences(
     private val context: Context,
@@ -166,32 +158,32 @@ internal class DrawerPreferences(
         }
     }
 
-
     /**
-     * Фаза B: однократный посев дефолтного дока (см. [DEFAULT_PIN_PACKAGES]).
-     * Вызывается из фабрики [AppDrawerViewModel] при создании вью-модели —
-     * сам запускает корутину, к suspend-интерфейсу [DrawerSettingsStore] не
-     * относится и в тестах не фигурирует.
-     *
-     * Пишется ровно один раз: флаг [PIN_SEEDED_KEY] ставится в той же транзакции.
-     * После посева любые открепления и перестановки пользователя уважаются
-     * навсегда. Повторный вызов — no-op.
+     * Фаза B: однократный посев дока пакетами из [DEFAULT_PIN_PACKAGES]. Резолв
+     * каждого пакета — launch-активность через PackageManager; у неустановленного
+     * она null, пакет пропускается. Флаг ставится в той же транзакции, что и
+     * список, поэтому после первого успешного посева он не повторится. Непустая
+     * дока пользователя (уже собранная до обновления) не перезаписывается —
+     * она важнее флага. Если ни одно приложение ещё не установлено, флаг не
+     * ставится и посев повторится при следующем открытии панели.
      */
-    fun seedDefaultPinsOnce(scope: CoroutineScope) {
-        scope.launch {
-            context.drawerDataStore.editOrLog(TAG) { prefs ->
-                if (prefs[PIN_SEEDED_KEY] == true) return@editOrLog
-                // Дока, уже собранная пользователем (до обновления), не трогаем:
-                // непустой порядок важнее флага.
-                if (resolvePinnedOrder(prefs[PINNED_ORDER_KEY], prefs[LEGACY_PINNED_KEY]).isEmpty()) {
-                    val components =
-                        DEFAULT_PIN_PACKAGES.mapNotNull { pkg ->
-                            context.packageManager.getLaunchIntentForPackage(pkg)?.component
-                        }
-                    if (components.isNotEmpty()) {
-                        prefs[PINNED_ORDER_KEY] = components.joinStoredList(PIN_SEPARATOR)
-                    }
+    suspend fun seedDefaultPinsOnce() {
+        context.drawerDataStore.editOrLog(TAG) { prefs ->
+            if (prefs[PIN_SEEDED_KEY] == true) return@editOrLog
+            if (!prefs[PINNED_ORDER_KEY].isNullOrEmpty() || !prefs[LEGACY_PINNED_KEY].isNullOrEmpty()) {
+                // Дока, уже собранная пользователем, — не наша заслуга: фиксируем
+                // посев как выполненный и ничего не трогаем.
+                prefs[PIN_SEEDED_KEY] = true
+                return@editOrLog
+            }
+            val components =
+                DEFAULT_PIN_PACKAGES.mapNotNull { pkg ->
+                    context.packageManager.getLaunchIntentForPackage(pkg)?.component?.flattenToShortString()
                 }
+            if (components.isNotEmpty()) {
+                prefs[PINNED_ORDER_KEY] = components.joinStoredList(PIN_SEPARATOR)
+                // Упорядоченный ключ авторитетен с первой записи.
+                prefs.remove(LEGACY_PINNED_KEY)
                 prefs[PIN_SEEDED_KEY] = true
             }
         }
