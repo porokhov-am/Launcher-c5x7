@@ -1,8 +1,11 @@
 package io.github.seijikohara.femto.data.apps
 
 import android.content.Context
+import android.content.pm.LauncherApps
+import android.os.Process
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -12,8 +15,11 @@ import io.github.seijikohara.femto.data.common.joinStoredList
 import io.github.seijikohara.femto.data.common.resetOnCorruption
 import io.github.seijikohara.femto.data.common.splitStoredList
 import io.github.seijikohara.femto.data.common.toEnumOr
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 /** App-drawer tile layout. */
 internal enum class DrawerLayout { GRID, LIST }
@@ -84,6 +90,28 @@ internal fun resolvePinnedOrder(
 
 // Internal (not private): DrawerPreferencesTest clears the raw store between
 // tests, because the store has no reset of its own.
+
+/**
+ * Фаза B: пакеты наших приложений для однократного посева дока. Порядок в
+ * списке — порядок в доке: Карты, Навигатор, Алиса, Яндекс Музыка, ВК Музыка,
+ * КиноПоиск, Погода. Неустановленные пакеты посев пропускает — кладутся только
+ * те ярлыки, чья launch-активность реально существует. Алиса ожидается как
+ * standalone-пакет ru.yandex.aliceassistant; если на устройстве стоит только
+ * «Яндекс — с Алисой», замените строку на "ru.yandex.searchplugin".
+ */
+internal val DEFAULT_PIN_PACKAGES =
+    listOf(
+        "ru.yandex.yandexmaps", // Яндекс Карты
+        "ru.yandex.navigator", // Яндекс Навигатор
+        "ru.yandex.aliceassistant", // Алиса (standalone)
+        "ru.yandex.music", // Яндекс Музыка
+        "com.vk.music", // ВК Музыка
+        "ru.kinopoisk", // КиноПоиск
+        "ru.yandex.weather", // Яндекс Погода
+    )
+
+// Internal (not private): DrawerPreferencesTest clears the raw store between
+// tests, because the store has no reset of its own.
 internal val Context.drawerDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "drawer_preferences",
     corruptionHandler = resetOnCorruption(TAG),
@@ -142,11 +170,40 @@ internal class DrawerPreferences(
         }
     }
 
+    /**
+     * Фаза B: однократный посев дока нашими приложениями. Пишется ровно один
+     * раз: флаг ставится в той же транзакции, что и список пинов. Дока,
+     * собранная пользователем до обновления (непустой порядок пинов), не
+     * перезаписывается — непустой порядок важнее флага. Если ни одно из
+     * приложений ещё не установлено, флаг не ставится и посев повторится при
+     * следующем открытии панели приложений. Вынесен из интерфейса
+     * [DrawerSettingsStore] сознательно: контракт стора для тестов не менялся.
+     */
+    suspend fun seedDefaultPinsOnce() {
+        withContext(Dispatchers.IO) {
+            val launcherApps = context.getSystemService(LauncherApps::class.java) ?: return@withContext
+            val components =
+                DEFAULT_PIN_PACKAGES.mapNotNull { pkg ->
+                    launcherApps.getLaunchActivityForPackage(pkg, Process.myUserHandle())
+                }
+            if (components.isEmpty()) return@withContext
+            context.drawerDataStore.editOrLog(TAG) { prefs ->
+                val existing = resolvePinnedOrder(prefs[PINNED_ORDER_KEY], prefs[LEGACY_PINNED_KEY])
+                if (existing.isEmpty()) {
+                    prefs[PINNED_ORDER_KEY] =
+                        components.map { it.flattenToShortString() }.joinStoredList(PIN_SEPARATOR)
+                }
+                prefs[SEEDED_KEY] = true
+            }
+        }
+    }
+
     private companion object {
         val LAYOUT_KEY = stringPreferencesKey("drawer_layout")
         val ICON_SIZE_KEY = stringPreferencesKey("drawer_icon_size")
         val PINNED_ORDER_KEY = stringPreferencesKey("drawer_pinned_order")
         val LEGACY_PINNED_KEY = stringSetPreferencesKey("drawer_pinned")
         val HIDDEN_KEY = stringSetPreferencesKey("drawer_hidden")
+        val SEEDED_KEY = booleanPreferencesKey("drawer_pin_seeded")
     }
 }
