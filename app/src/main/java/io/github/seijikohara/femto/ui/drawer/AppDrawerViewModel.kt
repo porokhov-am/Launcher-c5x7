@@ -17,7 +17,10 @@ import io.github.seijikohara.femto.data.apps.appKey
 import io.github.seijikohara.femto.data.apps.key
 import io.github.seijikohara.femto.data.common.WhileUiSubscribed
 import io.github.seijikohara.femto.ui.common.application
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -244,9 +247,16 @@ internal val AppDrawerViewModelFactory: ViewModelProvider.Factory =
             // Recent row reads.
             val appsRepository = AppsRepository(application)
             val recentApps = RecentAppsPreferences(application)
+            val drawerPrefs = DrawerPreferences(application)
+            // Фаза B: посев дока один раз за установку. Запуск вне пути
+            // состояния панели — в отдельном скоупе, чтобы фабрика не ждала
+            // LauncherApps, а панель открылась без задержки.
+            CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+                drawerPrefs.seedDefaultPinsOnce()
+            }
             AppDrawerViewModel(
                 queryApps = appsRepository::queryApps,
-                drawerSettings = DrawerPreferences(application),
+                drawerSettings = drawerPrefs,
                 recentComponents = recentApps.recentComponents,
                 launchApp = appsRepository::launch,
                 recordLaunch = recentApps::recordLaunch,
