@@ -83,20 +83,18 @@ internal fun resolvePinnedOrder(
         ?: legacy?.sorted()
         ?: emptyList()
 
-// Фаза B: закрепляем при первом запуске — «наши» приложения, порядок списка
-// = порядок в доке. Отсутствующий на устройстве пакет пропускается. Алиса —
-// standalone-ассистент (ru.yandex.aliceassistant); если на устройстве стоит
-// только «Яндекс — с Алисой», замените её пакет на ru.yandex.searchplugin
-// до первого срабатывания посева.
-internal val DEFAULT_PIN_PACKAGES = listOf(
-    "ru.yandex.yandexmaps",
-    "ru.yandex.navigator",
-    "ru.yandex.aliceassistant",
-    "ru.yandex.music",
-    "com.vk.music",
-    "ru.kinopoisk",
-    "ru.yandex.weather",
-)
+// Phase B: the default dock, seeded once on the first apps-panel open. Package
+// order is the dock order; packages that are not installed are skipped silently.
+internal val DEFAULT_PIN_PACKAGES =
+    listOf(
+        "ru.yandex.yandexmaps",
+        "ru.yandex.navigator",
+        "ru.yandex.aliceassistant",
+        "ru.yandex.music",
+        "com.vk.music",
+        "ru.kinopoisk",
+        "ru.yandex.weather",
+    )
 
 // Internal (not private): DrawerPreferencesTest clears the raw store between
 // tests, because the store has no reset of its own.
@@ -159,31 +157,29 @@ internal class DrawerPreferences(
     }
 
     /**
-     * Фаза B: однократный посев дока пакетами из [DEFAULT_PIN_PACKAGES]. Резолв
-     * каждого пакета — launch-активность через PackageManager; у неустановленного
-     * она null, пакет пропускается. Флаг ставится в той же транзакции, что и
-     * список, поэтому после первого успешного посева он не повторится. Непустая
-     * дока пользователя (уже собранная до обновления) не перезаписывается —
-     * она важнее флага. Если ни одно приложение ещё не установлено, флаг не
-     * ставится и посев повторится при следующем открытии панели.
+     * One-shot dock seeding: on the first apps-panel open, pin the installed
+     * defaults in dock order. A user-curated dock is never overwritten; the
+     * seed is marked done only when a non-empty pin list is on record (ours or
+     * the user's), so unpins and reorders made after the seed always persist.
+     * If none of the defaults is installed yet, no flag is written and the
+     * seeding retries on the next panel open.
      */
     suspend fun seedDefaultPinsOnce() {
         context.drawerDataStore.editOrLog(TAG) { prefs ->
             if (prefs[PIN_SEEDED_KEY] == true) return@editOrLog
-            if (!prefs[PINNED_ORDER_KEY].isNullOrEmpty() || !prefs[LEGACY_PINNED_KEY].isNullOrEmpty()) {
-                // Дока, уже собранная пользователем, — не наша заслуга: фиксируем
-                // посев как выполненный и ничего не трогаем.
-                prefs[PIN_SEEDED_KEY] = true
-                return@editOrLog
-            }
+            val existing = resolvePinnedOrder(prefs[PINNED_ORDER_KEY], prefs[LEGACY_PINNED_KEY])
             val components =
                 DEFAULT_PIN_PACKAGES.mapNotNull { pkg ->
-                    context.packageManager.getLaunchIntentForPackage(pkg)?.component?.flattenToShortString()
+                    context.packageManager
+                        .getLaunchIntentForPackage(pkg)
+                        ?.component
+                        ?.flattenToShortString()
                 }
             if (components.isNotEmpty()) {
-                prefs[PINNED_ORDER_KEY] = components.joinStoredList(PIN_SEPARATOR)
-                // Упорядоченный ключ авторитетен с первой записи.
-                prefs.remove(LEGACY_PINNED_KEY)
+                if (existing.isEmpty()) {
+                    prefs[PINNED_ORDER_KEY] = components.joinStoredList(PIN_SEPARATOR)
+                    prefs.remove(LEGACY_PINNED_KEY)
+                }
                 prefs[PIN_SEEDED_KEY] = true
             }
         }
